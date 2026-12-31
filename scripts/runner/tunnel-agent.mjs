@@ -1,0 +1,527 @@
+/**
+ * Runner-side outbound WSS tunnel agent.
+ * Connects outbound to the Gateway's /_tunnel endpoint and proxies HTTP + streaming + WebSockets
+ * transparently to the local Hermes Webapp listener (default http://127.0.0.1:9120).
+ */
+
+import http from "node:http";
+import crypto from "node:crypto";
+import { WebSocket } from "ws";
+
+const FRAME = Object.freeze({
+  CTRL_STATUS: 0x01,
+  CTRL_PING: 0x02,
+  CTRL_PONG: 0x03,
+  CTRL_SHUTDOWN: 0x04,
+
+  HTTP_REQ_OPEN: 0x10,
+  HTTP_REQ_DATA: 0x11,
+  HTTP_REQ_END: 0x12,
+  HTTP_RES_HEAD: 0x13,
+  HTTP_RES_DATA: 0x14,
+  HTTP_RES_END: 0x15,
+  HTTP_ABORT: 0x16,
+
+  WS_OPEN: 0x20,
+  WS_OPEN_OK: 0x21,
+  WS_OPEN_ERR: 0x22,
+  WS_FRAME: 0x23,
+  WS_CLOSE: 0x24,
+});
+
+const FLAG_BINARY = 0x01;
+const HEADER_BYTES = 6;
+
+function encodeFrame(type, streamId, payload = null, flags = 0) {
+  let body;
+  if (payload === null || payload === undefined) {
+    body = Buffer.alloc(0);
+  } else if (Buffer.isBuffer(payload)) {
+    body = payload;
+  } else if (payload instanceof Uint8Array) {
+    body = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
+  } else if (typeof payload === "string") {
+    body = Buffer.from(payload, "utf8");
+  } else {
+    body = Buffer.from(JSON.stringify(payload), "utf8");
+  }
+  const out = Buffer.allocUnsafe(HEADER_BYTES + body.length);
+  out[0] = type;
+  out.writeUInt32BE(streamId >>> 0, 1);
+  out[5] = flags & 0xff;
+  if (body.length > 0) body.copy(out, HEADER_BYTES);
+  return out;
+}
+
+function decodeFrame(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (b.length < HEADER_BYTES) throw new Error("Malformed frame");
+  return {
+    type: b[0],
+    streamId: b.readUInt32BE(1),
+    flags: b[5],
+    payload: b.subarray(HEADER_BYTES),
+  };
+}
+
+function signTunnelAuth(secret, ts, nonce, runId) {
+  return crypto
+    .createHmac("sha256", secret)
+    .update(`${ts}:${nonce}:${runId}`)
+    .digest("hex");
+}
+
+function pairsToHeaderObj(pairs) {
+  const out = {};
+  for (const [k, v] of pairs || []) {
+    const lower = String(k).toLowerCase();
+    if (lower in out) {
+      if (Array.isArray(out[lower])) out[lower].push(v);
+      else out[lower] = [out[lower], v];
+    } else {
+      out[lower] = v;
+    }
+  }
+  return out;
+}
+
+function rawHeadersToPairs(rawHeaders) {
+  const pairs = [];
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    pairs.push([rawHeaders[i], rawHeaders[i + 1]]);
+  }
+  return pairs;
+}
+
+function sanitizeWsCloseCode(code) {
+  if (typeof code !== "number" || !Number.isInteger(code)) return 1000;
+  if (code === 1000 || (code >= 1001 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006)) {
+    return code;
+  }
+  if (code >= 3000 && code <= 4999) return code;
+  return 1000;
+}
+
+export function createTunnelAgent(config = {}) {
+  const {
+    gatewayUrl,
+    sharedSecret,
+    runId = process.env.GITHUB_RUN_ID || `local-${process.pid}`,
+    hermesHost = "127.0.0.1",
+    hermesPort = 9120,
+    healthPath = "/api/status",
+    healthPollMs = 2000,
+    idleTimeoutMs = 30 * 60_000,
+    maxRuntimeMs = 330 * 60_000,
+    onShutdownRequested = null,
+    logger = console,
+  } = config;
+
+  const tunnelUrl = gatewayUrl
+    .replace(/^http:\/\//i, "ws://")
+    .replace(/^https:\/\//i, "wss://")
+    .replace(/\/+$/, "") + "/_tunnel";
+
+  const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+  const httpReqs = new Map();
+  const wsUpstreams = new Map();
+
+  let ws = null;
+  let stopped = false;
+  let hermesReady = false;
+  let reconnectDelayMs = 1000;
+  let reconnectTimer = null;
+  let lastActivityAt = Date.now();
+  const startedAt = Date.now();
+
+  function touchActivity() {
+    lastActivityAt = Date.now();
+  }
+
+  function send(buf) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(buf, { binary: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function sendStatus(overrideState = null) {
+    const activeStreams = httpReqs.size + wsUpstreams.size;
+    const state =
+      overrideState ||
+      (hermesReady ? (activeStreams > 0 ? "BUSY" : "READY") : "BOOTSTRAPPING");
+    send(encodeFrame(FRAME.CTRL_STATUS, 0, { state, hermesReady, runId, activeStreams }));
+  }
+
+  function probeHermes() {
+    return new Promise((resolve) => {
+      const req = http.request(
+        {
+          host: hermesHost,
+          port: hermesPort,
+          path: healthPath,
+          method: "GET",
+          headers: { Host: `127.0.0.1:${hermesPort}` },
+          timeout: 3000,
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode >= 200 && res.statusCode < 500);
+        }
+      );
+      req.on("error", () => resolve(false));
+      req.on("timeout", () => {
+        req.destroy();
+        resolve(false);
+      });
+      req.end();
+    });
+  }
+
+  function cleanupStreams() {
+    for (const [id, req] of httpReqs) {
+      try {
+        req.destroy();
+      } catch {}
+      httpReqs.delete(id);
+    }
+    for (const [id, uws] of wsUpstreams) {
+      try {
+        uws.close(1001, "tunnel_closed");
+      } catch {}
+      wsUpstreams.delete(id);
+    }
+  }
+
+  function handleMessage(rawData) {
+    let frame;
+    try {
+      frame = decodeFrame(rawData);
+    } catch {
+      return;
+    }
+
+    const { type, streamId, flags, payload } = frame;
+
+    if (type === FRAME.CTRL_PING) {
+      send(encodeFrame(FRAME.CTRL_PONG, 0));
+      return;
+    }
+    if (type === FRAME.CTRL_PONG) {
+      return;
+    }
+    if (type === FRAME.CTRL_SHUTDOWN) {
+      logger.log("[agent] Shutdown requested by Gateway");
+      triggerShutdown("gateway-shutdown");
+      return;
+    }
+
+    // ---- HTTP Proxy ----
+    if (type === FRAME.HTTP_REQ_OPEN) {
+      touchActivity();
+      let meta;
+      try {
+        meta = JSON.parse(payload.toString("utf8"));
+      } catch {
+        send(encodeFrame(FRAME.HTTP_ABORT, streamId));
+        return;
+      }
+
+      const headers = pairsToHeaderObj(meta.headers);
+      const req = http.request(
+        {
+          host: hermesHost,
+          port: hermesPort,
+          method: meta.method || "GET",
+          path: meta.url || "/",
+          headers,
+          agent: httpAgent,
+        },
+        (res) => {
+          touchActivity();
+          send(
+            encodeFrame(FRAME.HTTP_RES_HEAD, streamId, {
+              statusCode: res.statusCode,
+              statusMessage: res.statusMessage || "",
+              headers: rawHeadersToPairs(res.rawHeaders),
+            })
+          );
+          res.on("data", (chunk) => {
+            touchActivity();
+            send(encodeFrame(FRAME.HTTP_RES_DATA, streamId, chunk));
+          });
+          res.on("end", () => {
+            touchActivity();
+            send(encodeFrame(FRAME.HTTP_RES_END, streamId));
+            httpReqs.delete(streamId);
+          });
+          res.on("error", () => {
+            send(encodeFrame(FRAME.HTTP_ABORT, streamId));
+            httpReqs.delete(streamId);
+          });
+        }
+      );
+
+      req.on("error", () => {
+        send(encodeFrame(FRAME.HTTP_ABORT, streamId));
+        httpReqs.delete(streamId);
+      });
+
+      httpReqs.set(streamId, req);
+      return;
+    }
+
+    if (type === FRAME.HTTP_REQ_DATA) {
+      touchActivity();
+      const req = httpReqs.get(streamId);
+      if (req && !req.destroyed) req.write(payload);
+      return;
+    }
+
+    if (type === FRAME.HTTP_REQ_END) {
+      touchActivity();
+      const req = httpReqs.get(streamId);
+      if (req && !req.destroyed) req.end();
+      return;
+    }
+
+    if (type === FRAME.HTTP_ABORT) {
+      const req = httpReqs.get(streamId);
+      if (req) {
+        try {
+          req.destroy();
+        } catch {}
+        httpReqs.delete(streamId);
+      }
+      return;
+    }
+
+    // ---- WebSocket Proxy ----
+    if (type === FRAME.WS_OPEN) {
+      touchActivity();
+      let meta;
+      try {
+        meta = JSON.parse(payload.toString("utf8"));
+      } catch {
+        send(encodeFrame(FRAME.WS_OPEN_ERR, streamId, { statusCode: 400, message: "bad_open" }));
+        return;
+      }
+
+      const headers = pairsToHeaderObj(meta.headers);
+      const protocols = Array.isArray(meta.protocols) && meta.protocols.length > 0 ? meta.protocols : undefined;
+      const targetUrl = `ws://${hermesHost}:${hermesPort}${meta.url || "/api/ws"}`;
+
+      const uws = new WebSocket(targetUrl, protocols, {
+        headers,
+        maxPayload: 32 * 1024 * 1024,
+        perMessageDeflate: false,
+      });
+
+      let opened = false;
+      wsUpstreams.set(streamId, uws);
+
+      uws.on("open", () => {
+        opened = true;
+        touchActivity();
+        send(encodeFrame(FRAME.WS_OPEN_OK, streamId, { protocol: uws.protocol || "" }));
+      });
+
+      uws.on("unexpected-response", (_req, res) => {
+        res.resume();
+        if (!opened) {
+          send(
+            encodeFrame(FRAME.WS_OPEN_ERR, streamId, {
+              statusCode: res.statusCode || 502,
+              message: res.statusMessage || "upstream_rejected",
+            })
+          );
+          wsUpstreams.delete(streamId);
+        }
+      });
+
+      uws.on("message", (data, isBinary) => {
+        touchActivity();
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        send(encodeFrame(FRAME.WS_FRAME, streamId, buf, isBinary ? FLAG_BINARY : 0));
+      });
+
+      uws.on("close", (code, reasonBuf) => {
+        touchActivity();
+        const reason = reasonBuf ? reasonBuf.toString("utf8") : "";
+        if (!opened) {
+          send(encodeFrame(FRAME.WS_OPEN_ERR, streamId, { statusCode: 502, message: reason || "closed" }));
+        } else {
+          send(encodeFrame(FRAME.WS_CLOSE, streamId, { code, reason }));
+        }
+        wsUpstreams.delete(streamId);
+      });
+
+      uws.on("error", (err) => {
+        if (!opened) {
+          send(
+            encodeFrame(FRAME.WS_OPEN_ERR, streamId, {
+              statusCode: 502,
+              message: err?.message || "upstream_error",
+            })
+          );
+          wsUpstreams.delete(streamId);
+        }
+      });
+      return;
+    }
+
+    if (type === FRAME.WS_FRAME) {
+      touchActivity();
+      const uws = wsUpstreams.get(streamId);
+      if (uws && uws.readyState === WebSocket.OPEN) {
+        const isBinary = (flags & FLAG_BINARY) !== 0;
+        try {
+          uws.send(isBinary ? payload : payload.toString("utf8"), { binary: isBinary });
+        } catch {}
+      }
+      return;
+    }
+
+    if (type === FRAME.WS_CLOSE) {
+      const uws = wsUpstreams.get(streamId);
+      if (uws) {
+        let code = 1000;
+        let reason = "";
+        try {
+          const meta = JSON.parse(payload.toString("utf8"));
+          code = sanitizeWsCloseCode(meta.code);
+          reason = String(meta.reason || "").slice(0, 120);
+        } catch {}
+        try {
+          uws.close(code, reason);
+        } catch {}
+        wsUpstreams.delete(streamId);
+      }
+    }
+  }
+
+  function connect() {
+    if (stopped) return;
+    const ts = String(Date.now());
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const sig = signTunnelAuth(sharedSecret, ts, nonce, runId);
+
+    logger.log(`[agent] Connecting outbound tunnel to ${tunnelUrl} (runId=${runId})`);
+    const socket = new WebSocket(tunnelUrl, {
+      headers: {
+        "x-runner-ts": ts,
+        "x-runner-nonce": nonce,
+        "x-runner-id": runId,
+        "x-runner-sig": sig,
+      },
+      maxPayload: 32 * 1024 * 1024,
+      handshakeTimeout: 15_000,
+    });
+
+    ws = socket;
+
+    socket.on("open", () => {
+      reconnectDelayMs = 1000;
+      logger.log(`[agent] Tunnel connected (hermesReady=${hermesReady})`);
+      sendStatus();
+    });
+
+    socket.on("message", (data) => handleMessage(data));
+
+    socket.on("close", (code) => {
+      if (ws === socket) ws = null;
+      cleanupStreams();
+      if (stopped) return;
+      logger.warn(`[agent] Tunnel closed (code=${code}); reconnecting in ${reconnectDelayMs}ms...`);
+      reconnectTimer = setTimeout(() => connect(), reconnectDelayMs);
+      reconnectTimer.unref?.();
+      reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15_000);
+    });
+
+    socket.on("error", (err) => {
+      logger.warn(`[agent] Tunnel error: ${err?.message || err}`);
+    });
+  }
+
+  const healthTimer = setInterval(async () => {
+    if (stopped) return;
+    const ready = await probeHermes();
+    if (ready !== hermesReady) {
+      hermesReady = ready;
+      logger.log(`[agent] Local Hermes readiness changed -> ${hermesReady}`);
+      sendStatus();
+    }
+
+    const now = Date.now();
+    const active = httpReqs.size + wsUpstreams.size;
+    if (active > 0) {
+      touchActivity();
+    } else if (hermesReady && idleTimeoutMs > 0 && now - lastActivityAt >= idleTimeoutMs) {
+      logger.log(`[agent] Idle timeout (${Math.round(idleTimeoutMs / 60_000)}m) reached; shutting down cleanly`);
+      triggerShutdown("idle-timeout");
+      return;
+    }
+
+    if (maxRuntimeMs > 0 && now - startedAt >= maxRuntimeMs) {
+      logger.log(`[agent] Max runtime (${Math.round(maxRuntimeMs / 60_000)}m) reached; shutting down cleanly for backup`);
+      triggerShutdown("max-runtime");
+    }
+  }, healthPollMs);
+  healthTimer.unref?.();
+
+  function triggerShutdown(reason = "signal") {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(healthTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    sendStatus("STOPPING");
+    cleanupStreams();
+    if (ws && ws.readyState <= WebSocket.OPEN) {
+      try {
+        ws.close(1000, reason);
+      } catch {}
+    }
+    httpAgent.destroy();
+    if (typeof onShutdownRequested === "function") {
+      onShutdownRequested(reason);
+    }
+  }
+
+  connect();
+
+  return {
+    stop: triggerShutdown,
+    isReady: () => hermesReady,
+  };
+}
+
+// CLI entrypoint when executed directly
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const gatewayUrl = (process.env.GATEWAY_URL || "").trim();
+  const sharedSecret = (process.env.RUNNER_SHARED_SECRET || "").trim();
+  if (!gatewayUrl || !sharedSecret) {
+    console.error("[fatal] GATEWAY_URL and RUNNER_SHARED_SECRET are required");
+    process.exit(1);
+  }
+
+  const agent = createTunnelAgent({
+    gatewayUrl,
+    sharedSecret,
+    runId: process.env.GITHUB_RUN_ID || `runner-${process.pid}`,
+    hermesHost: process.env.HERMES_LOCAL_HOST || "127.0.0.1",
+    hermesPort: Number(process.env.HERMES_LOCAL_PORT || 9120),
+    idleTimeoutMs: Number(process.env.IDLE_TIMEOUT_MINUTES || 30) * 60_000,
+    maxRuntimeMs: Number(process.env.MAX_RUNTIME_MINUTES || 330) * 60_000,
+    onShutdownRequested: (reason) => {
+      console.log(`[agent] Exiting cleanly (reason=${reason})`);
+      setTimeout(() => process.exit(0), 250);
+    },
+  });
+
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, () => agent.stop(sig));
+  }
+}

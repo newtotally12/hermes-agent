@@ -1,0 +1,235 @@
+name: Hermes On-Demand Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      trigger_reason:
+        description: "Reason the runner was woken"
+        required: false
+        default: "manual"
+        type: string
+      idle_timeout_minutes:
+        description: "Auto-shutdown after N idle minutes (saves Actions minutes)"
+        required: false
+        default: "30"
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+# Hard guarantee at GitHub level: at most ONE Hermes runner executes at a time.
+concurrency:
+  group: hermes-live-runner
+  cancel-in-progress: false
+
+jobs:
+  run-hermes:
+    name: Run Hermes Gateway & Secure Tunnel
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout runner scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/runner
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install tunnel agent ws dependency
+        working-directory: scripts/runner
+        run: npm install --no-save --no-fund --no-audit ws@8.18.0
+
+      - name: Validate required secrets
+        env:
+          GATEWAY_URL: ${{ secrets.GATEWAY_URL }}
+          RUNNER_SHARED_SECRET: ${{ secrets.RUNNER_SHARED_SECRET }}
+          HERMES_BACKUP_KEY: ${{ secrets.HERMES_BACKUP_KEY }}
+        run: |
+          set -euo pipefail
+          for v in GATEWAY_URL RUNNER_SHARED_SECRET HERMES_BACKUP_KEY; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::Missing required GitHub secret: $v"
+              exit 1
+            fi
+          done
+          echo "All required runner secrets are present."
+
+      - name: Restore latest encrypted Hermes state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERMES_BACKUP_KEY: ${{ secrets.HERMES_BACKUP_KEY }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hermes-data" "$RUNNER_TEMP/backup-in"
+          # Fetch newest non-expired hermes-state-backup artifact (if any)
+          ARTIFACT_ID=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=10" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[0].id // empty')
+          if [ -n "$ARTIFACT_ID" ]; then
+            echo "Found encrypted state artifact id=$ARTIFACT_ID; downloading..."
+            gh api "repos/${REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > "$RUNNER_TEMP/backup-in/artifact.zip"
+            unzip -qo "$RUNNER_TEMP/backup-in/artifact.zip" -d "$RUNNER_TEMP/backup-in"
+            python3 scripts/runner/state_backup.py restore \
+              --in "$RUNNER_TEMP/backup-in/hermes-state.enc" \
+              --home "$RUNNER_TEMP/hermes-data"
+          else
+            echo "No previous backup artifact found — initializing fresh Hermes home."
+          fi
+          # Ensure UID 10000 (container hermes user) owns the mounted /opt/data directory
+          sudo chown -R 10000:10000 "$RUNNER_TEMP/hermes-data"
+
+      - name: Configure Hermes Webapp & Auth
+        env:
+          GATEWAY_URL: ${{ secrets.GATEWAY_URL }}
+          HERMES_DASHBOARD_SESSION_TOKEN: ${{ secrets.HERMES_DASHBOARD_SESSION_TOKEN }}
+          HERMES_DASHBOARD_OAUTH_CLIENT_ID: ${{ secrets.HERMES_DASHBOARD_OAUTH_CLIENT_ID }}
+          HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${{ secrets.HERMES_DASHBOARD_BASIC_AUTH_USERNAME }}
+          HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH: ${{ secrets.HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH }}
+          HERMES_PROVIDER_ENV: ${{ secrets.HERMES_PROVIDER_ENV }}
+        run: |
+          set -euo pipefail
+          DATA_DIR="$RUNNER_TEMP/hermes-data"
+          # Ensure webapp.enabled=true and webapp.public_url matches the fixed Gateway HTTPS URL
+          python3 - "$DATA_DIR/config.yaml" "$GATEWAY_URL" <<'PY'
+          import sys, pathlib, re
+          cfg_path = pathlib.Path(sys.argv[1])
+          public_url = sys.argv[2].rstrip("/")
+          text = cfg_path.read_text("utf-8") if cfg_path.exists() else ""
+          webapp_block = (
+              f"webapp:\n"
+              f"  enabled: true\n"
+              f"  host: 127.0.0.1\n"
+              f"  port: 9120\n"
+              f"  public_url: \"{public_url}\"\n"
+          )
+          if re.search(r"(?m)^webapp:\s*$", text):
+              text = re.sub(r"(?ms)^webapp:\s*\n(?:[ \t]+[^\n]*\n)*", webapp_block, text, count=1)
+          else:
+              if text and not text.endswith("\n"):
+                  text += "\n"
+              text += "\n" + webapp_block
+          cfg_path.write_text(text, "utf-8")
+          PY
+
+          # Optional: seed .env secrets if provided (only when .env does not already exist)
+          if [ -n "${HERMES_PROVIDER_ENV:-}" ] && [ ! -f "$DATA_DIR/.env" ]; then
+            printf '%s\n' "$HERMES_PROVIDER_ENV" > "$DATA_DIR/.env"
+            chmod 600 "$DATA_DIR/.env"
+          fi
+
+          # Verify at least one auth provider is configured (fail closed)
+          if [ -z "${HERMES_DASHBOARD_SESSION_TOKEN:-}" ] \
+             && [ -z "${HERMES_DASHBOARD_OAUTH_CLIENT_ID:-}" ] \
+             && [ -z "${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}" ] \
+             && [ ! -f "$DATA_DIR/webapp/sign-in-registration.json" ]; then
+            echo "::error::No Hermes Webapp auth provider configured! Set HERMES_DASHBOARD_SESSION_TOKEN, HERMES_DASHBOARD_OAUTH_CLIENT_ID, or HERMES_DASHBOARD_BASIC_AUTH_USERNAME/PASSWORD_HASH."
+            exit 1
+          fi
+          sudo chown -R 10000:10000 "$DATA_DIR"
+
+      - name: Pull official Hermes Agent image
+        run: docker pull nousresearch/hermes-agent:main
+
+      - name: Start Hermes container and outbound secure tunnel
+        env:
+          GATEWAY_URL: ${{ secrets.GATEWAY_URL }}
+          RUNNER_SHARED_SECRET: ${{ secrets.RUNNER_SHARED_SECRET }}
+          HERMES_DASHBOARD_SESSION_TOKEN: ${{ secrets.HERMES_DASHBOARD_SESSION_TOKEN }}
+          HERMES_DASHBOARD_OAUTH_CLIENT_ID: ${{ secrets.HERMES_DASHBOARD_OAUTH_CLIENT_ID }}
+          HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${{ secrets.HERMES_DASHBOARD_BASIC_AUTH_USERNAME }}
+          HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH: ${{ secrets.HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+          IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes || '30' }}
+          MAX_RUNTIME_MINUTES: "330"
+          HERMES_LOCAL_HOST: "127.0.0.1"
+          HERMES_LOCAL_PORT: "9120"
+        run: |
+          set -euo pipefail
+          # Start outbound tunnel agent immediately so Gateway sees BOOTSTRAPPING state
+          node scripts/runner/tunnel-agent.mjs &
+          AGENT_PID=$!
+
+          # Build docker env args without printing any secret values
+          ENV_FILE="$RUNNER_TEMP/hermes-docker.env"
+          : > "$ENV_FILE"
+          chmod 600 "$ENV_FILE"
+          for k in \
+            HERMES_DASHBOARD_SESSION_TOKEN \
+            HERMES_DASHBOARD_OAUTH_CLIENT_ID \
+            HERMES_DASHBOARD_BASIC_AUTH_USERNAME \
+            HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH \
+            OPENAI_API_KEY OPENROUTER_API_KEY ANTHROPIC_API_KEY NOUS_API_KEY
+          do
+            if [ -n "${!k:-}" ]; then
+              printf '%s=%s\n' "$k" "${!k}" >> "$ENV_FILE"
+            fi
+          done
+
+          # Bind ONLY on loopback 127.0.0.1:9120 — never exposed publicly on runner!
+          docker run -d --name hermes-live \
+            --network host \
+            --env-file "$ENV_FILE" \
+            -v "$RUNNER_TEMP/hermes-data:/opt/data" \
+            nousresearch/hermes-agent:main \
+            gateway run
+
+          rm -f "$ENV_FILE"
+
+          # Wait for tunnel-agent to exit (idle timeout, max runtime, or admin shutdown)
+          set +e
+          wait "$AGENT_PID"
+          AGENT_EXIT=$?
+          set -e
+          echo "Tunnel agent exited with code $AGENT_EXIT"
+
+          # Gracefully stop Hermes container so SQLite WAL checkpoints cleanly before backup
+          docker stop -t 20 hermes-live || true
+          docker rm -f hermes-live || true
+
+      - name: Save encrypted Hermes state backup
+        if: always()
+        env:
+          HERMES_BACKUP_KEY: ${{ secrets.HERMES_BACKUP_KEY }}
+        run: |
+          set -euo pipefail
+          docker stop -t 15 hermes-live 2>/dev/null || true
+          docker rm -f hermes-live 2>/dev/null || true
+          if [ -d "$RUNNER_TEMP/hermes-data" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/hermes-data"
+            mkdir -p "$RUNNER_TEMP/backup-out"
+            python3 scripts/runner/state_backup.py backup \
+              --home "$RUNNER_TEMP/hermes-data" \
+              --out "$RUNNER_TEMP/backup-out/hermes-state.enc"
+          fi
+
+      - name: Upload encrypted state artifact (90-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-state-backup
+          path: ${{ runner.temp }}/backup-out/hermes-state.enc
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Prune older backup artifacts (keep newest 3)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OLD_IDS=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=30" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[3:] | .[].id')
+          for id in $OLD_IDS; do
+            echo "Deleting old backup artifact id=$id"
+            gh api -X DELETE "repos/${REPO}/actions/artifacts/${id}" || true
+          done
