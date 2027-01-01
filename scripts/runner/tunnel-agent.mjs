@@ -8,6 +8,18 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { WebSocket } from "ws";
 
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const HOP_BY_HOP_WS = new Set([
+  "connection",
+  "upgrade",
+  "host",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-extensions",
+  "sec-websocket-protocol",
+  "sec-websocket-accept",
+]);
+
 const FRAME = Object.freeze({
   CTRL_STATUS: 0x01,
   CTRL_PING: 0x02,
@@ -91,6 +103,93 @@ function rawHeadersToPairs(rawHeaders) {
     pairs.push([rawHeaders[i], rawHeaders[i + 1]]);
   }
   return pairs;
+}
+
+/**
+ * Open the local Hermes WebSocket without requiring a selected subprotocol.
+ *
+ * `ws` aborts the handshake when the client offered protocols and the server
+ * selects none ("Server sent no subprotocol"). Hermes does that when the ticket
+ * is in the query string even if the client also offered `hermes-gateway-v1`.
+ * Offer the protocols, accept either a selected protocol or none, and expose
+ * the selection on `socket.protocol` (empty string when Hermes selected none).
+ */
+export function openUpstreamWebSocket(targetUrl, protocols, options = {}) {
+  const offered = Array.isArray(protocols) ? protocols.filter(Boolean) : [];
+  const socket = new WebSocket(null, [], { autoPong: true });
+  socket._isServer = false;
+  socket._readyState = WebSocket.CONNECTING;
+
+  const url = new URL(targetUrl);
+  const key = crypto.randomBytes(16).toString("base64");
+  const headers = {};
+  for (const [name, value] of Object.entries(options.headers || {})) {
+    if (!HOP_BY_HOP_WS.has(String(name).toLowerCase())) headers[name] = value;
+  }
+  headers.Host = `${url.hostname}:${url.port || (url.protocol === "wss:" ? 443 : 80)}`;
+  headers.Upgrade = "websocket";
+  headers.Connection = "Upgrade";
+  headers["Sec-WebSocket-Key"] = key;
+  headers["Sec-WebSocket-Version"] = "13";
+  if (offered.length > 0) {
+    headers["Sec-WebSocket-Protocol"] = offered.join(", ");
+  }
+
+  const req = http.request({
+    host: url.hostname,
+    port: url.port || 80,
+    path: `${url.pathname}${url.search}`,
+    headers,
+  });
+  socket._req = req;
+
+  const fail = (err) => {
+    if (socket.readyState === WebSocket.CONNECTING) {
+      socket._readyState = WebSocket.CLOSED;
+    }
+    socket.emit("error", err);
+  };
+
+  req.on("upgrade", (res, netSocket, head) => {
+    const digest = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+    if (res.headers["sec-websocket-accept"] !== digest) {
+      netSocket.destroy();
+      fail(new Error("Invalid Sec-WebSocket-Accept header"));
+      return;
+    }
+    const selected = String(res.headers["sec-websocket-protocol"] || "");
+    if (selected && offered.length > 0 && !offered.includes(selected)) {
+      netSocket.destroy();
+      fail(new Error("Server sent an invalid subprotocol"));
+      return;
+    }
+    socket._protocol = selected;
+    socket.setSocket(netSocket, head, {
+      maxPayload: options.maxPayload,
+      allowSynchronousEvents: true,
+    });
+  });
+
+  req.on("response", (res) => {
+    socket.emit("unexpected-response", req, res);
+  });
+  req.on("error", fail);
+  req.end();
+
+  const originalClose = socket.close.bind(socket);
+  socket.close = (code, reason) => {
+    if (socket.readyState === WebSocket.CONNECTING) {
+      try {
+        req.destroy();
+      } catch {}
+      socket._readyState = WebSocket.CLOSED;
+      socket.emit("close", 1006, Buffer.alloc(0));
+      return;
+    }
+    originalClose(code, reason);
+  };
+
+  return socket;
 }
 
 function sanitizeWsCloseCode(code) {
@@ -315,10 +414,9 @@ export function createTunnelAgent(config = {}) {
       const protocols = Array.isArray(meta.protocols) && meta.protocols.length > 0 ? meta.protocols : undefined;
       const targetUrl = `ws://${hermesHost}:${hermesPort}${meta.url || "/api/ws"}`;
 
-      const uws = new WebSocket(targetUrl, protocols, {
+      const uws = openUpstreamWebSocket(targetUrl, protocols, {
         headers,
         maxPayload: 32 * 1024 * 1024,
-        perMessageDeflate: false,
       });
 
       let opened = false;
