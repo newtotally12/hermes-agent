@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/newtotally12/hermes-agent/main/scri
 4. The installer prints `HERMES_SYNC_AGE_PUBLIC_KEY` and `HERMES_SYNC_DEPLOY_PUBLIC_KEY`. Add the age key to `recipients.txt`. Add the deploy key to `newtotally12/hermes-state` with write access.
 5. If the user timer does not run while logged out: `sudo loginctl enable-linger ubuntu`.
 
-The VPS cycle runs every 10 minutes and shortly after boot. Until the deploy key works, the cycle exits without changing the home. Gateway restart after a memory or skill merge is on by default and happens only when `/api/status` reports idle. Set `HERMES_SYNC_RESTART=off` to disable restart. If status cannot be read, files are still merged and the gateway is left running.
+The VPS cycle runs every 10 minutes and shortly after boot. It runs the script copies under `~/.hermes-sync/app` and does not download updates from `main`. After a sync script fix, rerun the install command above. Until the deploy key works, the cycle exits without changing the home. Gateway restart after a memory or skill merge is on by default and happens only when `/api/status` reports idle. Set `HERMES_SYNC_RESTART=off` to disable restart. If status cannot be read, files are still merged and the gateway is left running.
 
 ## Runner
 

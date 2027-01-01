@@ -21,6 +21,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 SYNC_DIR = Path(__file__).resolve().parent
@@ -30,7 +31,7 @@ if str(SYNC_DIR) not in sys.path:
 if str(RUNNER_DIR) not in sys.path:
     sys.path.insert(0, str(RUNNER_DIR))
 
-from hermes_merge import ImportSummary, merge_shared_tree  # noqa: E402
+from hermes_merge import ImportSummary, _hash_tree, merge_shared_tree  # noqa: E402
 
 MAX_SNAPSHOT_BYTES = 95 * 1024 * 1024
 SNAPSHOT_NAMES = ("memories", "skills", "cron", "sessions", "course", "SOUL.md", "profile.yaml", "state.db")
@@ -53,8 +54,24 @@ def redact(text: str, env: dict | None = None) -> str:
     return redacted
 
 
+def _decode_log(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    return data.decode("utf-8", "replace")
+
+
 def run(command: list[str], *, cwd: Path | None = None, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    result = subprocess.run(command, cwd=cwd, env=env, check=False, capture_output=True, text=True)
+    # Capture bytes. Git and age output can include binary blobs; decoding those
+    # as UTF-8 raises UnicodeDecodeError before the command result is usable.
+    raw = subprocess.run(command, cwd=cwd, env=env, check=False, capture_output=True)
+    result = subprocess.CompletedProcess(
+        raw.args,
+        raw.returncode,
+        _decode_log(raw.stdout),
+        _decode_log(raw.stderr),
+    )
     if check and result.returncode != 0:
         log(f"git command failed ({result.returncode}): {redact(' '.join(command), env)}")
         detail = redact((result.stderr or result.stdout or "").strip(), env)
@@ -152,13 +169,9 @@ def fetch_branch(repo: Path, branch: str, env: dict) -> str | None:
 
 def checkout_paths(repo: Path, ref: str, paths: list[str], dest: Path, env: dict) -> None:
     dest.mkdir(parents=True, exist_ok=True)
-    for rel in paths:
-        shown = run(git_cmd("show", f"{ref}:{rel}"), cwd=repo, env=env, check=False)
-        if shown.returncode != 0:
-            continue
-        target = dest / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # git show text mode would corrupt binary snapshots; use checkout instead.
+    if not paths:
+        return
+    # checkout writes the blob bytes. Do not pipe `git show` of a .age file through a text decoder.
     run(git_cmd("checkout", ref, "--", *paths), cwd=repo, env=env, check=False)
     for rel in paths:
         source = repo / rel
@@ -178,6 +191,11 @@ def list_tree(repo: Path, ref: str, prefix: str, env: dict) -> list[str]:
     if result.returncode != 0:
         return []
     return [line for line in result.stdout.splitlines() if line]
+
+
+def recipients_digest(keys: list[str]) -> str:
+    payload = "\n".join(sorted(keys)) + "\n"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def read_recipients(repo: Path, ref: str, env: dict) -> list[str]:
@@ -209,7 +227,6 @@ def age_decrypt(identity: Path, source: Path, dest: Path) -> None:
     result = subprocess.run(
         ["age", "-d", "-i", str(identity), "-o", str(dest), str(source)],
         capture_output=True,
-        text=True,
     )
     if result.returncode != 0:
         raise RuntimeError("age decrypt failed")
@@ -220,7 +237,7 @@ def age_encrypt(recipients: list[str], source: Path, dest: Path) -> None:
     for key in recipients:
         command.extend(["-r", key])
     command.append(str(source))
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(command, capture_output=True)
     if result.returncode != 0:
         raise RuntimeError("age encrypt failed")
 
@@ -275,10 +292,10 @@ def build_snapshot_tree(home: Path, stage: Path) -> dict[str, int]:
     jobs = stage / "cron" / "jobs.json"
     if jobs.is_file():
         try:
-            payload = json.loads(jobs.read_text("utf-8"))
+            payload = json.loads(jobs.read_bytes().decode("utf-8"))
             rows = payload.get("jobs", payload) if isinstance(payload, dict) else payload
             counts["cron_jobs"] = len(rows) if isinstance(rows, list) else 0
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             counts["cron_jobs"] = 0
     db = stage / "state.db"
     if db.is_file():
@@ -292,18 +309,20 @@ def build_snapshot_tree(home: Path, stage: Path) -> dict[str, int]:
     return counts
 
 
-def pack_snapshot(home: Path, work: Path) -> tuple[Path, dict]:
+def pack_snapshot(home: Path, work: Path) -> tuple[Path, dict, str]:
     stage = work / "stage"
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir()
     counts = build_snapshot_tree(home, stage)
+    # Hash file bytes, not the tar. Directory mtimes change on every pack.
+    content_sha = _hash_tree(stage)
     tar_path = work / "snapshot.tar"
     with tarfile.open(tar_path, "w") as tf:
         tf.add(stage, arcname=".")
     zst_path = work / "snapshot.tar.zst"
     subprocess.run(["zstd", "-19", "-q", "-f", "-o", str(zst_path), str(tar_path)], check=True)
-    return zst_path, counts
+    return zst_path, counts, content_sha
 
 
 def extract_snapshot(zst_path: Path, dest: Path) -> None:
@@ -483,7 +502,10 @@ def sync_once(args: argparse.Namespace) -> int:
             for meta_path in sorted(snap_dir.glob("*.json")):
                 if meta_path.name == f"{args.instance}.json":
                     continue
-                meta = json.loads(meta_path.read_text("utf-8"))
+                try:
+                    meta = json.loads(meta_path.read_bytes().decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
                 for import_id in meta.get("processed_imports") or []:
                     if import_id not in local_state["imports"]:
                         local_state["imports"].append(import_id)
@@ -498,15 +520,23 @@ def sync_once(args: argparse.Namespace) -> int:
                 instance = meta_path.name[: -len(".json")]
                 if instance == args.instance:
                     continue
-                meta = json.loads(meta_path.read_text("utf-8"))
-                digest = str(meta.get("sha256") or "")
+                try:
+                    meta = json.loads(meta_path.read_bytes().decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    log(f"Skipping snapshot metadata {meta_path.name}: not valid UTF-8 JSON.")
+                    continue
+                digest = str(meta.get("content_sha256") or meta.get("sha256") or "")
                 if digest and local_state["merged"].get(instance) == digest:
                     continue
                 age_path = pulled / "snapshots" / f"{instance}.tar.age"
                 if not age_path.is_file():
                     continue
                 plain = Path(tmp) / f"{instance}.tar.zst"
-                age_decrypt(identity, age_path, plain)
+                try:
+                    age_decrypt(identity, age_path, plain)
+                except RuntimeError:
+                    log(f"Skipping snapshot from {instance}: this instance cannot decrypt it.")
+                    continue
                 extracted = Path(tmp) / f"{instance}-tree"
                 extract_snapshot(plain, extracted)
                 summary = merge_shared_tree(extracted, args.home, ImportSummary())
@@ -520,34 +550,53 @@ def sync_once(args: argparse.Namespace) -> int:
                     local_state["merged"][instance] = digest
                 log(f"Merged snapshot from {instance}")
 
+    content_sha = ""
+    recip_sha = recipients_digest(recipients)
     with tempfile.TemporaryDirectory(prefix="hermes-push-") as tmp:
         work = Path(tmp)
-        packed, counts = pack_snapshot(args.home, work)
-        encrypted = work / f"{args.instance}.tar.age"
-        age_encrypt(recipients, packed, encrypted)
-        size = encrypted.stat().st_size
-        if size > MAX_SNAPSHOT_BYTES:
-            raise RuntimeError(f"snapshot is {size} bytes; GitHub rejects files over 100MB and this sync stops at 95MB")
-        digest = sha256_file(encrypted)
-        meta = {
-            "instance": args.instance,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "sha256": digest,
-            "bytes": size,
-            "counts": counts,
-            "processed_imports": sorted(set(local_state.get("imports", []))),
-        }
-        meta_path = work / f"{args.instance}.json"
-        meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", "utf-8")
-        publish_state_branch(
-            repo,
-            {
-                f"snapshots/{args.instance}.tar.age": encrypted,
-                f"snapshots/{args.instance}.json": meta_path,
-            },
-            env,
+        packed, counts, content_sha = pack_snapshot(args.home, work)
+        previous = {}
+        if pulled_snapshots is not None:
+            own_meta = pulled_snapshots / "snapshots" / f"{args.instance}.json"
+            if own_meta.is_file():
+                try:
+                    previous = json.loads(own_meta.read_bytes().decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    previous = {}
+        unchanged = (
+            previous.get("content_sha256") == content_sha
+            and previous.get("recipients_sha256") == recip_sha
         )
-        log(f"Published {args.instance} snapshot bytes={size} sha256={digest}")
+        if unchanged:
+            log(f"Snapshot for {args.instance} is unchanged and recipients match; not republishing.")
+        else:
+            encrypted = work / f"{args.instance}.tar.age"
+            age_encrypt(recipients, packed, encrypted)
+            size = encrypted.stat().st_size
+            if size > MAX_SNAPSHOT_BYTES:
+                raise RuntimeError(f"snapshot is {size} bytes; GitHub rejects files over 100MB and this sync stops at 95MB")
+            digest = sha256_file(encrypted)
+            meta = {
+                "instance": args.instance,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "sha256": digest,
+                "content_sha256": content_sha,
+                "recipients_sha256": recip_sha,
+                "bytes": size,
+                "counts": counts,
+                "processed_imports": sorted(set(local_state.get("imports", []))),
+            }
+            meta_path = work / f"{args.instance}.json"
+            meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", "utf-8")
+            publish_state_branch(
+                repo,
+                {
+                    f"snapshots/{args.instance}.tar.age": encrypted,
+                    f"snapshots/{args.instance}.json": meta_path,
+                },
+                env,
+            )
+            log(f"Published {args.instance} snapshot bytes={size} sha256={digest}")
 
     save_state(local_state_path, local_state)
     (state_dir / "last-cycle.json").write_text(
@@ -576,6 +625,7 @@ def main() -> None:
             raise SystemExit(sync_once(args))
     except Exception as exc:
         log(f"Sync failed: {type(exc).__name__}: {exc}")
+        traceback.print_exc()
         if args.dry_run:
             raise SystemExit(1)
         print(f"::warning::Hermes state sync failed: {type(exc).__name__}: {exc}", flush=True)

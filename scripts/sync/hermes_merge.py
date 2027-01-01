@@ -96,7 +96,10 @@ def _hash_tree(root: Path) -> str:
 def _frontmatter(skill_md: Path) -> dict[str, str]:
     if not skill_md.is_file():
         return {}
-    text = skill_md.read_text("utf-8", errors="replace")
+    try:
+        text = skill_md.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
     if not text.startswith("---"):
         return {}
     end = text.find("\n---", 3)
@@ -208,8 +211,14 @@ def merge_memories(legacy_memories: Path, home: Path, summary: ImportSummary) ->
         if _hash_file(src) == _hash_file(dest):
             bucket.skipped_identical += 1
             continue
-        current = dest.read_text("utf-8", errors="replace")
-        incoming = src.read_text("utf-8", errors="replace")
+        try:
+            current = dest.read_bytes().decode("utf-8")
+            incoming = src.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            # Binary memory files are copied only when the destination is absent.
+            bucket.conflicts_resolved += 1
+            print(f"[import] memory {rel}: keeping existing non-text file")
+            continue
         seen = set(_memory_entries(current))
         added_entries = [entry for entry in _memory_entries(incoming) if entry not in seen]
         if not added_entries:
@@ -225,7 +234,10 @@ def merge_memories(legacy_memories: Path, home: Path, summary: ImportSummary) ->
 def _load_jobs(path: Path) -> list[dict]:
     if not path.is_file():
         return []
-    data = json.loads(path.read_text("utf-8"))
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
     if isinstance(data, list):
         jobs = data
     elif isinstance(data, dict):

@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -155,6 +157,177 @@ class PublishTests(unittest.TestCase):
             )
             self.assertEqual(kept.stdout, b"aria-snapshot-1")
             self.assertEqual(git(aria, "rev-list", "--count", "origin/state"), "1")
+
+
+def _age_key(path: Path) -> str:
+    subprocess.run(["age-keygen", "-o", str(path)], check=True, capture_output=True)
+    return subprocess.run(["age-keygen", "-y", str(path)], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _init_state_remote(root: Path, recipients: list[str]) -> Path:
+    bare = root / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    seed = root / "seed"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    (seed / "recipients.txt").write_text("\n".join(recipients) + "\n", "utf-8")
+    subprocess.run(["git", "add", "recipients.txt"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-m", "recipients"],
+        cwd=seed,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "branch", "-M", "main"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=bare, check=True, capture_output=True)
+    return bare
+
+
+class BinaryAndRecipientTests(unittest.TestCase):
+    def test_checkout_of_binary_snapshot_does_not_decode_as_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            blob = b"age-encryption.org/v1\n" + bytes([0xB9]) + bytes(range(256))
+            (repo / "snapshots").mkdir()
+            (repo / "snapshots" / "github.tar.age").write_bytes(blob)
+            subprocess.run(["git", "add", "snapshots/github.tar.age"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-m", "snap"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            dest = root / "out"
+            hermes_sync.checkout_paths(repo, "HEAD", ["snapshots/github.tar.age"], dest, os.environ.copy())
+            self.assertEqual((dest / "snapshots" / "github.tar.age").read_bytes(), blob)
+
+    def test_binary_home_files_survive_snapshot_and_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            skill = home / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("---\nname: demo\n---\n", "utf-8")
+            blob = bytes([0xB9, 0x00, 0xFF]) + b"skill-bytes"
+            (skill / "blob.bin").write_bytes(blob)
+            cron = home / "cron"
+            cron.mkdir()
+            (cron / "jobs.json").write_text('{"jobs": []}\n', "utf-8")
+            db = cron / "executions.db"
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY, payload BLOB)")
+            conn.execute("INSERT INTO runs (payload) VALUES (?)", (blob,))
+            conn.commit()
+            conn.close()
+            work = root / "work"
+            work.mkdir()
+            packed, counts, _content = hermes_sync.pack_snapshot(home, work)
+            self.assertGreaterEqual(counts["files"], 3)
+            extracted = root / "extracted"
+            hermes_sync.extract_snapshot(packed, extracted)
+            self.assertEqual((extracted / "skills" / "demo" / "blob.bin").read_bytes(), blob)
+            copied = sqlite3.connect(extracted / "cron" / "executions.db")
+            self.assertEqual(copied.execute("SELECT payload FROM runs").fetchone()[0], blob)
+            copied.close()
+
+            other = root / "other"
+            other.mkdir()
+            hermes_merge.merge_shared_tree(extracted, other)
+            self.assertEqual((other / "skills" / "demo" / "blob.bin").read_bytes(), blob)
+            merged = sqlite3.connect(other / "cron" / "executions.db")
+            self.assertEqual(merged.execute("SELECT payload FROM runs").fetchone()[0], blob)
+            merged.close()
+
+    def test_undecryptable_peer_still_publishes_and_recipient_change_republishes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            aria_key = root / "aria.key"
+            github_key = root / "github.key"
+            aria_pub = _age_key(aria_key)
+            github_pub = _age_key(github_key)
+            bare = _init_state_remote(root, [aria_pub, github_pub])
+
+            peer_home = root / "peer-home"
+            (peer_home / "memories").mkdir(parents=True)
+            (peer_home / "memories" / "MEMORY.md").write_text("from github\n", "utf-8")
+            peer_work = root / "peer-work"
+            peer_work.mkdir()
+            packed, _counts, _content = hermes_sync.pack_snapshot(peer_home, peer_work)
+            peer_age = root / "github.tar.age"
+            # Existing runner snapshot was encrypted only to the runner key.
+            subprocess.run(["age", "-r", github_pub, "-o", str(peer_age), str(packed)], check=True, capture_output=True)
+            peer_meta = root / "github.json"
+            peer_meta.write_text(json.dumps({"instance": "github", "sha256": "peer"}) + "\n", "utf-8")
+            publisher = root / "publisher"
+            subprocess.run(["git", "clone", str(bare), str(publisher)], check=True, capture_output=True)
+            hermes_sync.publish_state_branch(
+                publisher,
+                {"snapshots/github.tar.age": peer_age, "snapshots/github.json": peer_meta},
+                os.environ.copy(),
+            )
+
+            home = root / "aria-home"
+            (home / "memories").mkdir(parents=True)
+            (home / "memories" / "MEMORY.md").write_text("from aria\n", "utf-8")
+            skill = home / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("---\nname: demo\n---\n", "utf-8")
+            (skill / "blob.bin").write_bytes(bytes([0xB9, 0x01]))
+            state_dir = root / "aria-state"
+            state_dir.mkdir()
+            (state_dir / "age.key").write_text(aria_key.read_text("utf-8"), "utf-8")
+            args = argparse.Namespace(
+                home=home,
+                instance="aria",
+                state_dir=state_dir,
+                repo=str(bare),
+                ssh_key=root / "unused-key",
+                dry_run=False,
+            )
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            self.assertEqual((home / "memories" / "MEMORY.md").read_text("utf-8"), "from aria\n")
+
+            check = root / "check"
+            subprocess.run(["git", "clone", str(bare), str(check)], check=True, capture_output=True)
+            subprocess.run(["git", "fetch", "origin", "state"], cwd=check, check=True, capture_output=True)
+            names = git(check, "ls-tree", "-r", "--name-only", "origin/state")
+            self.assertIn("snapshots/aria.tar.age", names)
+            self.assertIn("snapshots/github.tar.age", names)
+            meta = json.loads(git(check, "show", "origin/state:snapshots/aria.json"))
+            self.assertEqual(meta["recipients_sha256"], hermes_sync.recipients_digest([aria_pub, github_pub]))
+            first_created = meta["created_at"]
+            first_content = meta["content_sha256"]
+
+            # Unchanged content and recipients: do not rewrite the snapshot.
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            subprocess.run(["git", "fetch", "origin", "state"], cwd=check, check=True, capture_output=True)
+            again = json.loads(git(check, "show", "origin/state:snapshots/aria.json"))
+            self.assertEqual(again["created_at"], first_created)
+            self.assertEqual(again["content_sha256"], first_content)
+
+            extra_key = root / "extra.key"
+            extra_pub = _age_key(extra_key)
+            seed = root / "seed-recipients"
+            subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+            (seed / "recipients.txt").write_text("\n".join([aria_pub, github_pub, extra_pub]) + "\n", "utf-8")
+            subprocess.run(["git", "add", "recipients.txt"], cwd=seed, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-m", "add recipient"],
+                cwd=seed,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "push", "origin", "main"], cwd=seed, check=True, capture_output=True)
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            subprocess.run(["git", "fetch", "origin", "state"], cwd=check, check=True, capture_output=True)
+            republished = json.loads(git(check, "show", "origin/state:snapshots/aria.json"))
+            self.assertEqual(
+                republished["recipients_sha256"],
+                hermes_sync.recipients_digest([aria_pub, github_pub, extra_pub]),
+            )
+            self.assertEqual(republished["content_sha256"], first_content)
 
 
 if __name__ == "__main__":
