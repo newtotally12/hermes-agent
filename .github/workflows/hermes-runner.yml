@@ -203,6 +203,10 @@ jobs:
             fi
           done
 
+          # Restored/configured files must be owned by the container hermes UID
+          # before the bind mount is used.
+          sudo chown -R 10000:10000 "$RUNNER_TEMP/hermes-data"
+
           # --network host: the tunnel agent runs on the runner and reaches
           # Hermes at 127.0.0.1:9120. With host networking, a loopback bind
           # inside the container is the runner loopback (not published).
@@ -246,15 +250,27 @@ jobs:
           HERMES_BACKUP_KEY: ${{ secrets.HERMES_BACKUP_KEY }}
         run: |
           set -euo pipefail
-          docker stop -t 15 hermes-live 2>/dev/null || true
+          # Stop the container first so SQLite can checkpoint WAL into state.db.
+          docker stop -t 20 hermes-live 2>/dev/null || true
           docker rm -f hermes-live 2>/dev/null || true
           HOME_DIR="$RUNNER_TEMP/hermes-data"
+          if [ ! -d "$HOME_DIR" ]; then
+            echo "No Hermes home directory; nothing to back up."
+            exit 0
+          fi
+          # The home is owned by UID 10000 after docker run and is not
+          # traversable by the runner user until it is chowned back.
+          sudo chown -R "$(id -u):$(id -g)" "$HOME_DIR"
           if [ -f "$HOME_DIR/config.yaml" ] || [ -f "$HOME_DIR/.env" ] || [ -f "$HOME_DIR/state.db" ]; then
-            sudo chown -R "$(id -u):$(id -g)" "$HOME_DIR"
             mkdir -p "$RUNNER_TEMP/backup-out"
             python3 scripts/runner/state_backup.py backup \
               --home "$HOME_DIR" \
               --out "$RUNNER_TEMP/backup-out/hermes-state.enc"
+            if [ ! -s "$RUNNER_TEMP/backup-out/hermes-state.enc" ]; then
+              echo "::error::Hermes home exists but encrypted backup was not produced."
+              exit 1
+            fi
+            echo "Backup ready: $(wc -c < "$RUNNER_TEMP/backup-out/hermes-state.enc") bytes; state.db=$( [ -f "$HOME_DIR/state.db" ] && echo yes || echo no )"
           else
             echo "No Hermes state to back up."
           fi

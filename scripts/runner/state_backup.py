@@ -37,8 +37,6 @@ EXCLUDE_DIR_NAMES = {
 }
 
 EXCLUDE_FILE_SUFFIXES = (
-    ".db-wal",
-    ".db-shm",
     ".db-journal",
     ".lock",
     ".pid",
@@ -48,6 +46,16 @@ EXCLUDE_FILE_SUFFIXES = (
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CRYPTO_SCRIPT = SCRIPT_DIR / "crypto_aes_gcm.mjs"
+
+
+def _checkpoint_sqlite(src: Path) -> None:
+    """Fold WAL pages into the main DB after the container has stopped."""
+    conn = sqlite3.connect(str(src), timeout=30.0)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _copy_sqlite_consistent(src: Path, dst: Path) -> None:
@@ -78,6 +86,8 @@ def cmd_backup(hermes_home: Path, out_enc: Path) -> None:
         return
 
     out_enc.parent.mkdir(parents=True, exist_ok=True)
+    state_db = hermes_home / "state.db"
+    state_db_present = state_db.is_file()
 
     with tempfile.TemporaryDirectory(prefix="hermes-bkp-") as tmp:
         tmp_path = Path(tmp)
@@ -85,6 +95,7 @@ def cmd_backup(hermes_home: Path, out_enc: Path) -> None:
         stage.mkdir()
 
         file_count = 0
+        wal_count = 0
         for root, dirs, files in os.walk(hermes_home):
             root_path = Path(root)
             rel_root = root_path.relative_to(hermes_home)
@@ -100,12 +111,22 @@ def cmd_backup(hermes_home: Path, out_enc: Path) -> None:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if fname.endswith(".db"):
                     try:
+                        _checkpoint_sqlite(src)
+                    except sqlite3.DatabaseError as exc:
+                        print(f"[backup] WAL checkpoint skipped for {rel}: {exc}", file=sys.stderr)
+                    try:
                         _copy_sqlite_consistent(src, dst)
                     except sqlite3.DatabaseError:
                         shutil.copy2(src, dst)
                 else:
                     shutil.copy2(src, dst)
+                if fname.endswith(".db-wal") or fname.endswith(".db-shm"):
+                    wal_count += 1
                 file_count += 1
+
+        if file_count == 0:
+            print("[backup] Home directory exists but no files were staged.", file=sys.stderr)
+            sys.exit(1)
 
         tar_path = tmp_path / "state.tar.gz"
         with tarfile.open(tar_path, "w:gz", compresslevel=6) as tf:
@@ -115,8 +136,14 @@ def cmd_backup(hermes_home: Path, out_enc: Path) -> None:
             ["node", str(CRYPTO_SCRIPT), "encrypt", str(tar_path), str(out_enc)],
             check=True,
         )
-        size_kb = out_enc.stat().st_size // 1024
-        print(f"[backup] Encrypted {file_count} files -> {out_enc} ({size_kb} KiB)")
+        if not out_enc.is_file() or out_enc.stat().st_size == 0:
+            print("[backup] Encryption produced no output.", file=sys.stderr)
+            sys.exit(1)
+        size_bytes = out_enc.stat().st_size
+        print(
+            f"[backup] Encrypted {file_count} files ({size_bytes} bytes) -> {out_enc}; "
+            f"state.db={'yes' if state_db_present else 'no'}; wal_or_shm={wal_count}"
+        )
 
 
 def _safe_extract(tf: tarfile.TarFile, dest: Path) -> None:
@@ -145,7 +172,11 @@ def cmd_restore(in_enc: Path, hermes_home: Path) -> None:
         )
         with tarfile.open(tar_path, "r:gz") as tf:
             _safe_extract(tf, hermes_home)
-        print(f"[restore] Restored Hermes state into {hermes_home}")
+        restored = sum(1 for p in hermes_home.rglob("*") if p.is_file())
+        print(
+            f"[restore] Restored Hermes state into {hermes_home} "
+            f"({restored} files; state.db={'yes' if (hermes_home / 'state.db').is_file() else 'no'})"
+        )
 
 
 def main() -> None:
