@@ -910,46 +910,35 @@ def repair_local_receipts(home: Path, apply: bool) -> int:
         log(f"No state.db under {home}")
         return 1
     mismatches = find_local_receipt_mismatches(db)
+    ids = [item["session_id"] for item in mismatches]
+    log(f"Local receipt mismatches: {len(ids)}")
+    for session_id in ids:
+        log(session_id)
     if not mismatches:
-        log("No local session receipt mismatches.")
         return 0
-    for item in mismatches:
-        log(f"{item['problem']}: {item['session_id']}")
     if not apply:
-        log("Dry run: no rows changed. Re-run with --apply to delete orphan local sessions.")
+        log("Dry run: no rows changed.")
         return 0
-    hermes = shutil.which("hermes")
+    deleted = 0
     for item in mismatches:
         session_id = item["session_id"]
-        if item["problem"] == "receipt_without_session":
-            conn = sqlite3.connect(str(db), timeout=30)
-            try:
-                conn.execute("PRAGMA busy_timeout=30000")
-                conn.execute("DELETE FROM state_meta WHERE key=?", ("gateway.local_policy.v1:" + session_id,))
-                conn.commit()
-            finally:
-                conn.close()
-            log(f"Removed receipt with no session: {session_id}")
-            continue
-        if hermes:
-            deleted = subprocess.run(
-                [hermes, "sessions", "delete", session_id, "--yes"],
-                check=False,
-            )
-            if deleted.returncode == 0:
-                log(f"Deleted orphan local session {session_id}")
-                continue
-            log(f"hermes sessions delete failed for {session_id}; leaving the row in place")
-            continue
         conn = sqlite3.connect(str(db), timeout=30)
         try:
             conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
-            conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+            if item["problem"] != "receipt_without_session":
+                conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
+                conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+            for prefix in (
+                "gateway.local_policy.v1:",
+                "gateway.local_legacy.v1:",
+                "gateway.viewer_close.v1:",
+            ):
+                conn.execute("DELETE FROM state_meta WHERE key=?", (prefix + session_id,))
             conn.commit()
+            deleted += 1
         finally:
             conn.close()
-        log(f"Deleted orphan local session {session_id}")
+    log(f"Deleted local receipt mismatches: {deleted}")
     return 0
 
 
