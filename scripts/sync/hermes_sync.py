@@ -920,13 +920,22 @@ def repair_local_receipts(home: Path, apply: bool) -> int:
         log("Dry run: no rows changed.")
         return 0
     deleted = 0
+    kept = 0
     for item in mismatches:
         session_id = item["session_id"]
         conn = sqlite3.connect(str(db), timeout=30)
         try:
             conn.execute("PRAGMA busy_timeout=30000")
             if item["problem"] != "receipt_without_session":
-                conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
+                message_count = conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE session_id=?",
+                    (session_id,),
+                ).fetchone()[0]
+                if message_count:
+                    # A missing receipt makes the chat unopenable, but the transcript is still history.
+                    log(f"Kept session with messages: {session_id}")
+                    kept += 1
+                    continue
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
             for prefix in (
                 "gateway.local_policy.v1:",
@@ -939,6 +948,36 @@ def repair_local_receipts(home: Path, apply: bool) -> int:
         finally:
             conn.close()
     log(f"Deleted local receipt mismatches: {deleted}")
+    log(f"Kept local sessions with messages: {kept}")
+    return 0
+
+
+def restore_local_history(home: Path, source_db: Path, apply: bool) -> int:
+    """Copy sessions missing from home out of a source state.db. Dry run unless apply is set."""
+    target = home / "state.db"
+    if not target.is_file() or not source_db.is_file():
+        log("Restore needs both the home state.db and --from-db.")
+        return 1
+    source = sqlite3.connect(f"file:{source_db}?mode=ro", uri=True)
+    dest = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+    try:
+        source_ids = [row[0] for row in source.execute("SELECT id FROM sessions ORDER BY id")]
+        dest_ids = {row[0] for row in dest.execute("SELECT id FROM sessions")}
+    finally:
+        source.close()
+        dest.close()
+    missing = [session_id for session_id in source_ids if session_id not in dest_ids]
+    log(f"Sessions missing from home: {len(missing)}")
+    for session_id in missing:
+        log(session_id)
+    if not apply or not missing:
+        if not apply:
+            log("Dry run: no rows changed.")
+        return 0
+    from hermes_merge import ImportSummary, merge_state_db
+
+    merge_state_db(source_db, home, ImportSummary())
+    log(f"Restored missing sessions from source db: {len(missing)}")
     return 0
 
 
@@ -949,6 +988,13 @@ def main() -> None:
         parser.add_argument("--apply", action="store_true", help="Delete orphan rows. Default is a dry run.")
         args = parser.parse_args(sys.argv[2:])
         raise SystemExit(repair_local_receipts(args.home, args.apply))
+    if len(sys.argv) > 1 and sys.argv[1] == "restore-local-history":
+        parser = argparse.ArgumentParser(description="Restore sessions that are missing from a Hermes home")
+        parser.add_argument("--home", required=True, type=Path)
+        parser.add_argument("--from-db", required=True, type=Path)
+        parser.add_argument("--apply", action="store_true", help="Write missing sessions. Default is a dry run.")
+        args = parser.parse_args(sys.argv[2:])
+        raise SystemExit(restore_local_history(args.home, args.from_db, args.apply))
     parser = argparse.ArgumentParser(description="Sync one Hermes instance with the shared state repo")
     parser.add_argument("--home", required=True, type=Path)
     parser.add_argument("--instance", required=True, choices=("github", "aria"))

@@ -270,6 +270,60 @@ class ReceiptAndRaceTests(unittest.TestCase):
             self.assertIsNone(conn.execute("SELECT 1 FROM sessions WHERE id=?", (orphan,)).fetchone())
             conn.close()
 
+    def test_repair_keeps_a_local_session_that_has_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            conn = build_db(home / "state.db")
+            orphan = local_id("/home/one", "user-1", "req-history")
+            conn.execute(
+                "INSERT INTO sessions (id, source, started_at, title) VALUES (?, 'local', 1, 'history')",
+                (orphan,),
+            )
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES (?, 'user', 'keep', 1, 'uid-keep')",
+                (orphan,),
+            )
+            conn.commit()
+            conn.close()
+            self.assertEqual(hermes_sync.repair_local_receipts(home, apply=True), 0)
+            conn = sqlite3.connect(home / "state.db")
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM sessions WHERE id=?", (orphan,)).fetchone())
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (orphan,)).fetchone()[0], 1)
+            conn.close()
+
+    def test_restore_copies_a_missing_session_and_its_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            live = build_db(home / "state.db")
+            live.close()
+            source = root / "source.db"
+            remote = build_db(source)
+            imported = add_local_session(remote, "/home/two", "req-restore", "restored")
+            remote.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES (?, 'user', 'hello', 1, 'uid-restore')",
+                (imported,),
+            )
+            remote.commit()
+            remote.close()
+            self.assertEqual(hermes_sync.restore_local_history(home, source, apply=False), 0)
+            conn = sqlite3.connect(home / "state.db")
+            self.assertIsNone(conn.execute("SELECT 1 FROM sessions WHERE id=?", (imported,)).fetchone())
+            conn.close()
+            self.assertEqual(hermes_sync.restore_local_history(home, source, apply=True), 0)
+            conn = sqlite3.connect(home / "state.db")
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM sessions WHERE id=?", (imported,)).fetchone())
+            self.assertIsNotNone(
+                conn.execute(
+                    "SELECT 1 FROM state_meta WHERE key=?",
+                    ("gateway.local_policy.v1:" + imported,),
+                ).fetchone()
+            )
+            self.assertEqual(conn.execute("SELECT content FROM messages WHERE session_id=?", (imported,)).fetchone()[0], "hello")
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

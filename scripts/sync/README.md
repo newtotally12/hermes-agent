@@ -57,7 +57,14 @@ python3 "$GITHUB_WORKSPACE/scripts/sync/hermes_sync.py" repair-local-receipts --
 python3 "$GITHUB_WORKSPACE/scripts/sync/hermes_sync.py" repair-local-receipts --home "$RUNNER_TEMP/hermes-data" --apply
 ```
 
-`--apply` runs `hermes sessions delete <id> --yes` when the `hermes` command is available. Otherwise it deletes that orphan session and its messages directly.
+`--apply` deletes a mismatched `local-*` session only when it has no messages. A session that still has messages is kept and logged, because deleting it would remove history even though the missing receipt makes the chat unopenable.
+
+To copy sessions back from another `state.db` without deleting anything:
+
+```bash
+python3 scripts/sync/hermes_sync.py restore-local-history --home ~/.hermes --from-db /path/to/source-state.db
+python3 scripts/sync/hermes_sync.py restore-local-history --home ~/.hermes --from-db /path/to/source-state.db --apply
+```
 
 ## Legacy imports
 
