@@ -15,6 +15,7 @@ SYNC_CMD=(
   --state-dir "$SYNC_HOME"
   --ssh-key "$SYNC_HOME/deploy_key"
   --repo "${HERMES_STATE_REPO:-git@github.com:newtotally12/hermes-state.git}"
+  --idle-pause
 )
 if command -v ionice >/dev/null 2>&1; then
   ionice -c3 nice -n 10 "${SYNC_CMD[@]}"

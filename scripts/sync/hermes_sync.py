@@ -44,6 +44,8 @@ from hermes_merge import (  # noqa: E402
 
 MAX_SNAPSHOT_BYTES = 95 * 1024 * 1024
 ZSTD_LEVEL = "3"
+VPS_INTERVAL_SEC = 4 * 60
+VPS_REMOTE_CHECK_SEC = 30 * 60
 SNAPSHOT_NAMES = ("memories", "skills", "cron", "sessions", "course", "SOUL.md", "profile.yaml", "state.db")
 STATE_BRANCH = "state"
 MAIN_BRANCH = "main"
@@ -619,6 +621,51 @@ def status_ports(home: Path) -> list[int]:
     return ports
 
 
+def _record_vps_cycle(state_dir: Path, local_state: dict, local_state_path: Path, *, remote_checked: bool, published_fingerprint: str | None) -> None:
+    now = time.time()
+    vps = local_state.get("vps") if isinstance(local_state.get("vps"), dict) else {}
+    vps["last_cycle_at"] = now
+    if remote_checked:
+        vps["last_remote_check"] = now
+    if published_fingerprint is not None:
+        vps["published_fingerprint"] = published_fingerprint
+    local_state["vps"] = vps
+    save_state(local_state_path, local_state)
+    (state_dir / "last-cycle.json").write_text(json.dumps({"changed": {}}, indent=2) + "\n", "utf-8")
+
+
+def _vps_idle_exit(args: argparse.Namespace, local_state: dict, local_state_path: Path, url: str, env: dict) -> bool:
+    """Return True when this VPS cycle can finish with no network.
+
+    Local fingerprint is computed first. A remote check happens only when local
+    content changed, the last remote check is at least 30 minutes old, or the
+    wall clock jumped by more than two timer intervals (a pause/resume).
+    """
+    now = time.time()
+    fingerprint = local_fingerprint(args.home)
+    vps = local_state.get("vps") if isinstance(local_state.get("vps"), dict) else {}
+    last_cycle = vps.get("last_cycle_at")
+    last_remote = vps.get("last_remote_check")
+    resumed = isinstance(last_cycle, (int, float)) and (now - float(last_cycle)) > (2 * VPS_INTERVAL_SEC)
+    local_unchanged = vps.get("published_fingerprint") == fingerprint
+    remote_fresh = isinstance(last_remote, (int, float)) and (now - float(last_remote)) < VPS_REMOTE_CHECK_SEC
+    if local_unchanged and remote_fresh and not resumed:
+        log("Local content unchanged; skipping sync with no network.")
+        _record_vps_cycle(args.state_dir, local_state, local_state_path, remote_checked=False, published_fingerprint=None)
+        return True
+    if local_unchanged and not resumed and remote_fresh:
+        return False
+    if local_unchanged:
+        # Remote check only. Pull later only if the peer heads moved.
+        heads = ls_remote_heads(url, env)
+        previous = local_state.get("noop") if isinstance(local_state.get("noop"), dict) else {}
+        if heads.get("state") == previous.get("state") and heads.get("main") == previous.get("main") and heads.get("state"):
+            log("Remote heads unchanged; skipping pull.")
+            _record_vps_cycle(args.state_dir, local_state, local_state_path, remote_checked=True, published_fingerprint=None)
+            return True
+    return False
+
+
 def sync_once(args: argparse.Namespace) -> int:
     state_dir = args.state_dir
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -630,6 +677,11 @@ def sync_once(args: argparse.Namespace) -> int:
     env = git_env(token, ssh_key)
     url = repo_url(args.repo, token)
     repo = state_dir / "repo"
+    local_state_path = state_dir / "sync-state.json"
+    local_state = load_state(local_state_path)
+    if getattr(args, "idle_pause", False) and not args.dry_run:
+        if _vps_idle_exit(args, local_state, local_state_path, url, env):
+            return 0
     try:
         ensure_clone(url, repo, env)
     except subprocess.CalledProcessError as exc:
@@ -637,9 +689,8 @@ def sync_once(args: argparse.Namespace) -> int:
         print(f"::warning::State repo clone failed: {reason}", flush=True)
         return 1 if args.dry_run else 0
 
-    local_state_path = state_dir / "sync-state.json"
-    local_state = load_state(local_state_path)
-    if not args.dry_run:
+    fingerprint = ""
+    if not args.dry_run and not getattr(args, "idle_pause", False):
         fingerprint = local_fingerprint(args.home)
         heads = ls_remote_heads(url, env)
         previous_noop = local_state.get("noop") if isinstance(local_state.get("noop"), dict) else {}
@@ -677,6 +728,8 @@ def sync_once(args: argparse.Namespace) -> int:
             return 1
         log("Dry run: age identity parsed; no snapshot was pushed.")
         return 0
+    if getattr(args, "idle_pause", False):
+        fingerprint = local_fingerprint(args.home)
     pulled_snapshots = None
     pull_tmp = None
     if state_sha:
@@ -745,7 +798,10 @@ def sync_once(args: argparse.Namespace) -> int:
                 previous = json.loads(own_meta.read_bytes().decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 previous = {}
-    local_unchanged = local_fingerprint(args.home) == fingerprint
+    published_before = fingerprint
+    if getattr(args, "idle_pause", False):
+        published_before = (local_state.get("vps") or {}).get("published_fingerprint") or ""
+    local_unchanged = local_fingerprint(args.home) == published_before
     if local_unchanged and previous.get("recipients_sha256") == recip_sha and previous.get("content_sha256"):
         log(f"Local content and recipients for {args.instance} are unchanged; not repacking.")
         published_state = state_sha
@@ -789,11 +845,18 @@ def sync_once(args: argparse.Namespace) -> int:
                 )
                 log(f"Published {args.instance} snapshot bytes={size} sha256={digest}")
 
+    published_fingerprint = local_fingerprint(args.home)
     local_state["noop"] = {
         "main": main_sha,
         "state": published_state or "",
-        "fingerprint": local_fingerprint(args.home),
+        "fingerprint": published_fingerprint,
     }
+    if getattr(args, "idle_pause", False):
+        vps = local_state.get("vps") if isinstance(local_state.get("vps"), dict) else {}
+        vps["last_cycle_at"] = time.time()
+        vps["last_remote_check"] = vps["last_cycle_at"]
+        vps["published_fingerprint"] = published_fingerprint
+        local_state["vps"] = vps
     save_state(local_state_path, local_state)
     (state_dir / "last-cycle.json").write_text(
         json.dumps({"changed": local_state.get("changed", {})}, indent=2) + "\n",
@@ -814,6 +877,11 @@ def main() -> None:
     parser.add_argument("--repo", default="https://github.com/newtotally12/hermes-state.git")
     parser.add_argument("--ssh-key", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true", help="Clone and fetch only; do not merge or push.")
+    parser.add_argument(
+        "--idle-pause",
+        action="store_true",
+        help="VPS mode: avoid network unless local content changed, a remote check is due, or the VM resumed.",
+    )
     args = parser.parse_args()
     lock_path = args.state_dir / "sync.lock"
     try:

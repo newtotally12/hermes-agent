@@ -29,7 +29,11 @@ curl -fsSL https://raw.githubusercontent.com/newtotally12/hermes-agent/main/scri
 4. The installer prints `HERMES_SYNC_AGE_PUBLIC_KEY` and `HERMES_SYNC_DEPLOY_PUBLIC_KEY`. Add the age key to `recipients.txt`. Add the deploy key to `newtotally12/hermes-state` with write access.
 5. If the user timer does not run while logged out: `sudo loginctl enable-linger ubuntu`.
 
-The VPS cycle runs every 10 minutes and shortly after boot. It runs the script copies under `~/.hermes-sync/app` and does not download updates from `main`. After a sync script fix, rerun the install command above. A cycle with no remote or local change exits after `git ls-remote` and a local mtime check, without decrypting or packing. Until the deploy key works, the cycle exits without changing the home. Gateway restart after a memory or skill merge is on by default and happens only when `/api/status` reports idle. The port comes from `webapp.port` in `config.yaml`. Set `HERMES_SYNC_RESTART=off` to disable restart. If status cannot be read, files are still merged and the gateway is left running.
+The VPS cycle runs every 4 minutes and shortly after boot. It runs the script copies under `~/.hermes-sync/app` and does not download updates from `main`. After a sync script fix, rerun the install command above. Until the deploy key works, the cycle exits without changing the home. Gateway restart after a memory or skill merge is on by default and happens only when `/api/status` reports idle. The port comes from `webapp.port` in `config.yaml`. Set `HERMES_SYNC_RESTART=off` to disable restart. If status cannot be read, files are still merged and the gateway is left running.
+
+### Freestyle idle pause
+
+The Freestyle VM bills for every second it is running and pauses after 10 minutes with no network traffic. A paused VM does not bill compute, and inbound traffic resumes it. The sync timer is therefore 4 minutes, so a local change is published before that idle pause. Each VPS cycle computes a local fingerprint first and uses no network when that fingerprint matches the last successful publish and the last remote check was less than 30 minutes ago. A local change runs a full sync. If the local content is unchanged but the last remote check is at least 30 minutes old, or the wall clock jumped by more than 8 minutes since the previous cycle, the cycle does one `git ls-remote` and pulls only when the peer heads changed. The runner does not use this idle-pause mode.
 
 ## Runner
 

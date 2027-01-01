@@ -59,11 +59,11 @@ EOF
 
 cat > "$UNIT_DIR/hermes-sync.timer" << 'EOF'
 [Unit]
-Description=Run Hermes state sync every 10 minutes
+Description=Run Hermes state sync every 4 minutes
 
 [Timer]
 OnBootSec=1min
-OnUnitActiveSec=10min
+OnUnitActiveSec=4min
 Persistent=true
 
 [Install]
@@ -91,7 +91,8 @@ ensure_user_bus() {
 
 ensure_user_bus
 systemctl --user daemon-reload
-systemctl --user enable --now hermes-sync.timer
+systemctl --user enable hermes-sync.timer
+systemctl --user restart hermes-sync.timer
 
 echo "HERMES_SYNC_AGE_PUBLIC_KEY=${AGE_PUBLIC}"
 echo "HERMES_SYNC_DEPLOY_PUBLIC_KEY=$(cat "$SYNC_HOME/deploy_key.pub")"

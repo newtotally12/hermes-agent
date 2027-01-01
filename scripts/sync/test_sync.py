@@ -357,6 +357,56 @@ class BinaryAndRecipientTests(unittest.TestCase):
             self.assertEqual(hermes_sync.sync_once(args), 0)
             self.assertLess(time.monotonic() - started, 2.0)
 
+    def test_idle_pause_skips_network_until_remote_check_or_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "aria.key"
+            pub = _age_key(key)
+            bare = _init_state_remote(root, [pub])
+            home = root / "home"
+            (home / "memories").mkdir(parents=True)
+            (home / "memories" / "MEMORY.md").write_text("steady\n", "utf-8")
+            state_dir = root / "state"
+            state_dir.mkdir()
+            (state_dir / "age.key").write_text(key.read_text("utf-8"), "utf-8")
+            args = argparse.Namespace(
+                home=home,
+                instance="aria",
+                state_dir=state_dir,
+                repo=str(bare),
+                ssh_key=root / "unused",
+                dry_run=False,
+                idle_pause=True,
+            )
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            # A missing remote proves the next unchanged cycle does no network.
+            args.repo = str(root / "missing.git")
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+
+            state = json.loads((state_dir / "sync-state.json").read_text("utf-8"))
+            state["vps"]["last_remote_check"] = time.time() - (31 * 60)
+            state["vps"]["last_cycle_at"] = time.time()
+            (state_dir / "sync-state.json").write_text(json.dumps(state), "utf-8")
+            args.repo = str(bare)
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            checked = json.loads((state_dir / "sync-state.json").read_text("utf-8"))
+            self.assertGreater(checked["vps"]["last_remote_check"], time.time() - 30)
+
+            checked["vps"]["last_cycle_at"] = time.time() - (9 * 60)
+            checked["vps"]["last_remote_check"] = time.time()
+            (state_dir / "sync-state.json").write_text(json.dumps(checked), "utf-8")
+            before = checked["vps"]["last_remote_check"]
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            resumed = json.loads((state_dir / "sync-state.json").read_text("utf-8"))
+            self.assertGreaterEqual(resumed["vps"]["last_remote_check"], before)
+
+            before_change = json.loads((state_dir / "sync-state.json").read_text("utf-8"))["noop"]["state"]
+            (home / "memories" / "MEMORY.md").write_text("steady\nchanged\n", "utf-8")
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            published = json.loads((state_dir / "sync-state.json").read_text("utf-8"))
+            self.assertEqual(published["vps"]["published_fingerprint"], hermes_sync.local_fingerprint(home))
+            self.assertNotEqual(published["noop"]["state"], before_change)
+
     def test_status_ports_prefer_config_webapp_port(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
