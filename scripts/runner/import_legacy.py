@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -39,6 +38,7 @@ from hermes_merge import (  # noqa: E402
     merge_skills,
     merge_soul,
     merge_state_db,
+    stage_synced_home,
     _commit_staged_home,
 )
 
@@ -61,7 +61,7 @@ def _safe_extract(archive: Path, dest: Path) -> None:
     dest_resolved = dest.resolve()
     with tarfile.open(archive, "r:*") as tf:
         for member in tf.getmembers():
-            if member.issym() or member.islnk():
+            if member.issym() or member.islnk() or not member.isreg():
                 continue
             target = (dest / member.name).resolve()
             if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
@@ -87,10 +87,12 @@ def merge_legacy(legacy_root: Path, home: Path, *, include_credentials: bool = T
 
     with tempfile.TemporaryDirectory(prefix="hermes-import-stage-") as tmp:
         stage = Path(tmp) / "home"
-        if any(home.iterdir()):
-            shutil.copytree(home, stage)
-        else:
-            stage.mkdir()
+        extra = []
+        if include_config:
+            extra.append("config.yaml")
+        if include_credentials:
+            extra.extend([".env", "auth.json"])
+        stage_synced_home(home, stage, tuple(extra))
         merge_skills(legacy_home / "skills", stage, summary)
         merge_memories(legacy_home / "memories", stage, summary)
         merge_cron(legacy_home / "cron", stage, summary)
@@ -111,7 +113,12 @@ def merge_legacy(legacy_root: Path, home: Path, *, include_credentials: bool = T
 
         if include_credentials:
             merge_credentials(legacy_root / "credentials", stage, summary)
-        _commit_staged_home(stage, home)
+        commit_extra = []
+        if include_config:
+            commit_extra.append("config.yaml")
+        if include_credentials:
+            commit_extra.extend([".env", "auth.json"])
+        _commit_staged_home(stage, home, tuple(commit_extra))
     print(summary.render())
     return summary
 

@@ -31,7 +31,16 @@ if str(SYNC_DIR) not in sys.path:
 if str(RUNNER_DIR) not in sys.path:
     sys.path.insert(0, str(RUNNER_DIR))
 
-from hermes_merge import ImportSummary, _hash_tree, merge_shared_tree  # noqa: E402
+from hermes_merge import (  # noqa: E402
+    ImportSummary,
+    _hash_tree,
+    copy_sqlite_file,
+    copy_synced_tree,
+    is_copyable_file,
+    is_real_dir,
+    merge_shared_tree,
+    skip_sync_name,
+)
 
 MAX_SNAPSHOT_BYTES = 95 * 1024 * 1024
 SNAPSHOT_NAMES = ("memories", "skills", "cron", "sessions", "course", "SOUL.md", "profile.yaml", "state.db")
@@ -232,57 +241,23 @@ def age_decrypt(identity: Path, source: Path, dest: Path) -> None:
         raise RuntimeError("age decrypt failed")
 
 
-def age_encrypt(recipients: list[str], source: Path, dest: Path) -> None:
-    command = ["age", "-o", str(dest)]
-    for key in recipients:
-        command.extend(["-r", key])
-    command.append(str(source))
-    result = subprocess.run(command, capture_output=True)
-    if result.returncode != 0:
-        raise RuntimeError("age encrypt failed")
-
-
-def _copy_sqlite(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    source = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
-    try:
-        dest = sqlite3.connect(str(dst))
-        try:
-            source.backup(dest)
-        finally:
-            dest.close()
-    finally:
-        source.close()
-
-
 def build_snapshot_tree(home: Path, stage: Path) -> dict[str, int]:
     counts = {"files": 0, "skills": 0, "memory_files": 0, "cron_jobs": 0, "sessions": 0}
     for name in SNAPSHOT_NAMES:
         source = home / name
-        if not source.exists():
-            continue
         dest = stage / name
-        if source.is_dir():
-            for path in source.rglob("*"):
-                if not path.is_file() or path.is_symlink():
-                    continue
-                rel = path.relative_to(home)
-                target = stage / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if path.suffix == ".db":
-                    _copy_sqlite(path, target)
-                elif path.name.endswith(".db-wal") or path.name.endswith(".db-shm"):
-                    continue
-                else:
-                    shutil.copy2(path, target)
+        if name == "state.db" or source.suffix == ".db":
+            if is_copyable_file(source):
+                copy_sqlite_file(source, dest)
                 counts["files"] += 1
-        elif source.suffix == ".db":
-            _copy_sqlite(source, dest)
-            counts["files"] += 1
-        else:
+            continue
+        if is_real_dir(source):
+            copy_synced_tree(source, dest)
+        elif is_copyable_file(source):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, dest)
-            counts["files"] += 1
+    if stage.exists():
+        counts["files"] = sum(1 for path in stage.rglob("*") if path.is_file())
     skills = stage / "skills"
     if skills.is_dir():
         counts["skills"] = sum(1 for path in skills.rglob("SKILL.md") if path.is_file())
@@ -309,6 +284,52 @@ def build_snapshot_tree(home: Path, stage: Path) -> dict[str, int]:
     return counts
 
 
+def _run_pipeline(commands: list[list[str]], *, stdin_path: Path | None = None, stdout_path: Path | None = None) -> None:
+    """Run commands with stdout piped to the next stdin. Does not buffer payloads in Python."""
+    procs: list[subprocess.Popen] = []
+    stdin_handle = stdin_path.open("rb") if stdin_path is not None else None
+    stdout_handle = stdout_path.open("wb") if stdout_path is not None else None
+    try:
+        previous = stdin_handle
+        for index, command in enumerate(commands):
+            last = index == len(commands) - 1
+            proc = subprocess.Popen(
+                command,
+                stdin=previous,
+                stdout=(stdout_handle if stdout_handle is not None else subprocess.DEVNULL) if last else subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            # Close the parent's copy so the next process sees EOF.
+            if previous is not None and previous is not stdin_handle:
+                previous.close()
+            procs.append(proc)
+            previous = proc.stdout
+        errors = []
+        for proc in procs:
+            stderr = proc.stderr.read() if proc.stderr is not None else b""
+            code = proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            if code != 0:
+                errors.append(_decode_log(stderr).strip() or f"exit {code}")
+        if errors:
+            raise RuntimeError("snapshot pipeline failed: " + "; ".join(errors))
+    finally:
+        if stdin_handle is not None:
+            stdin_handle.close()
+        if stdout_handle is not None:
+            stdout_handle.close()
+        for proc in procs:
+            if proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr is not None and not proc.stderr.closed:
+                proc.stderr.close()
+            if proc.poll() is None:
+                proc.kill()
+
+
 def pack_snapshot(home: Path, work: Path) -> tuple[Path, dict, str]:
     stage = work / "stage"
     if stage.exists():
@@ -317,27 +338,98 @@ def pack_snapshot(home: Path, work: Path) -> tuple[Path, dict, str]:
     counts = build_snapshot_tree(home, stage)
     # Hash file bytes, not the tar. Directory mtimes change on every pack.
     content_sha = _hash_tree(stage)
-    tar_path = work / "snapshot.tar"
-    with tarfile.open(tar_path, "w") as tf:
-        tf.add(stage, arcname=".")
     zst_path = work / "snapshot.tar.zst"
-    subprocess.run(["zstd", "-19", "-q", "-f", "-o", str(zst_path), str(tar_path)], check=True)
+    _run_pipeline(
+        [
+            ["tar", "-cf", "-", "-C", str(stage), "."],
+            ["zstd", "-19", "-q", "-c"],
+        ],
+        stdout_path=zst_path,
+    )
     return zst_path, counts, content_sha
 
 
-def extract_snapshot(zst_path: Path, dest: Path) -> None:
-    tar_path = dest.parent / (dest.name + ".tar")
-    subprocess.run(["zstd", "-d", "-q", "-f", "-o", str(tar_path), str(zst_path)], check=True)
+def _extract_tar_stream(stream, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(tar_path, "r") as tf:
-        dest_resolved = dest.resolve()
-        for member in tf.getmembers():
-            if member.issym() or member.islnk():
+    dest_resolved = dest.resolve()
+    with tarfile.open(fileobj=stream, mode="r|*") as tf:
+        for member in tf:
+            if member.issym() or member.islnk() or not member.isreg():
+                continue
+            if skip_sync_name(Path(member.name).name):
                 continue
             target = (dest / member.name).resolve()
-            if not str(target).startswith(str(dest_resolved)):
+            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
                 raise RuntimeError("snapshot member escaped destination")
             tf.extract(member, dest)
+
+
+def extract_snapshot(zst_path: Path, dest: Path) -> None:
+    proc = subprocess.Popen(
+        ["zstd", "-d", "-q", "-c", str(zst_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    try:
+        _extract_tar_stream(proc.stdout, dest)
+    finally:
+        proc.stdout.close()
+        stderr = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.stderr is not None:
+            proc.stderr.close()
+        code = proc.wait()
+        if code != 0:
+            raise RuntimeError(f"zstd decompress failed: {_decode_log(stderr).strip()}")
+
+
+def age_encrypt(recipients: list[str], source: Path, dest: Path) -> None:
+    command = ["age", "-o", str(dest)]
+    for key in recipients:
+        command.extend(["-r", key])
+    _run_pipeline([command], stdin_path=source)
+
+
+def encrypt_staged_snapshot(stage: Path, recipients: list[str], dest: Path) -> None:
+    command = ["age", "-o", str(dest)]
+    for key in recipients:
+        command.extend(["-r", key])
+    _run_pipeline(
+        [
+            ["tar", "-cf", "-", "-C", str(stage), "."],
+            ["zstd", "-19", "-q", "-c"],
+            command,
+        ],
+    )
+
+
+def decrypt_snapshot(identity: Path, source: Path, dest: Path) -> None:
+    proc = subprocess.Popen(
+        ["age", "-d", "-i", str(identity), "-o", "-", str(source)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    zstd = subprocess.Popen(
+        ["zstd", "-d", "-q", "-c"],
+        stdin=proc.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    proc.stdout.close()
+    assert zstd.stdout is not None
+    try:
+        _extract_tar_stream(zstd.stdout, dest)
+    finally:
+        zstd.stdout.close()
+        if zstd.stderr is not None:
+            zstd.stderr.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        zstd_code = zstd.wait()
+        age_code = proc.wait()
+        if age_code != 0 or zstd_code != 0:
+            raise RuntimeError("age decrypt failed")
 
 
 def load_state(path: Path) -> dict:
@@ -410,11 +502,17 @@ def process_imports(repo: Path, main_sha: str, home: Path, identity: Path, state
         with tempfile.TemporaryDirectory(prefix="hermes-import-") as tmp:
             tmp_path = Path(tmp)
             encrypted = tmp_path / "import.age"
-            # Partial clone fetches this blob on demand instead of the whole history.
-            blob = subprocess.run(git_cmd("show", f"{main_sha}:{name}"), cwd=repo, env=env, capture_output=True)
+            # Stream the blob to disk. capture_output would hold the whole import in RAM.
+            with encrypted.open("wb") as handle:
+                blob = subprocess.run(
+                    git_cmd("show", f"{main_sha}:{name}"),
+                    cwd=repo,
+                    env=env,
+                    stdout=handle,
+                    stderr=subprocess.PIPE,
+                )
             if blob.returncode != 0:
                 raise RuntimeError(f"could not read import {import_id}")
-            encrypted.write_bytes(blob.stdout)
             plain = tmp_path / "import.tar"
             try:
                 age_decrypt(identity, encrypted, plain)
@@ -424,15 +522,8 @@ def process_imports(repo: Path, main_sha: str, home: Path, identity: Path, state
                 continue
             extracted = tmp_path / "extracted"
             extracted.mkdir()
-            with tarfile.open(plain, "r:*") as tf:
-                extracted_resolved = extracted.resolve()
-                for member in tf.getmembers():
-                    if member.issym() or member.islnk():
-                        continue
-                    target = (extracted / member.name).resolve()
-                    if not str(target).startswith(str(extracted_resolved)):
-                        raise RuntimeError("import member escaped destination")
-                    tf.extract(member, extracted)
+            with plain.open("rb") as handle:
+                _extract_tar_stream(handle, extracted)
             from import_legacy import _find_root, merge_legacy
 
             # Runner may add missing .env keys. VPS sync never imports credentials or config.
@@ -531,14 +622,12 @@ def sync_once(args: argparse.Namespace) -> int:
                 age_path = pulled / "snapshots" / f"{instance}.tar.age"
                 if not age_path.is_file():
                     continue
-                plain = Path(tmp) / f"{instance}.tar.zst"
+                extracted = Path(tmp) / f"{instance}-tree"
                 try:
-                    age_decrypt(identity, age_path, plain)
+                    decrypt_snapshot(identity, age_path, extracted)
                 except RuntimeError:
                     log(f"Skipping snapshot from {instance}: this instance cannot decrypt it.")
                     continue
-                extracted = Path(tmp) / f"{instance}-tree"
-                extract_snapshot(plain, extracted)
                 summary = merge_shared_tree(extracted, args.home, ImportSummary())
                 log(summary.render().replace("[import]", "[sync]"))
                 changed = local_state.setdefault("changed", {})
@@ -571,7 +660,7 @@ def sync_once(args: argparse.Namespace) -> int:
             log(f"Snapshot for {args.instance} is unchanged and recipients match; not republishing.")
         else:
             encrypted = work / f"{args.instance}.tar.age"
-            age_encrypt(recipients, packed, encrypted)
+            encrypt_staged_snapshot(work / "stage", recipients, encrypted)
             size = encrypted.stat().st_size
             if size > MAX_SNAPSHOT_BYTES:
                 raise RuntimeError(f"snapshot is {size} bytes; GitHub rejects files over 100MB and this sync stops at 95MB")

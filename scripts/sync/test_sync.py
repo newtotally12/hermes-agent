@@ -6,8 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
+import time
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -328,6 +331,91 @@ class BinaryAndRecipientTests(unittest.TestCase):
                 hermes_sync.recipients_digest([aria_pub, github_pub, extra_pub]),
             )
             self.assertEqual(republished["content_sha256"], first_content)
+
+
+class HomeSafetyTests(unittest.TestCase):
+    def test_sockets_fifos_locks_and_unrelated_cache_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / "memories").mkdir(parents=True)
+            (home / "memories" / "MEMORY.md").write_text("keep\n", "utf-8")
+            (home / "skills" / "demo").mkdir(parents=True)
+            (home / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n", "utf-8")
+            (home / "cron").mkdir()
+            (home / "cron" / "jobs.json").write_text('{"jobs": []}\n', "utf-8")
+            (home / "cron" / "ticker.lock").write_text("lock\n", "utf-8")
+            (home / "cron" / "heartbeat").write_text("beat\n", "utf-8")
+            (home / "gateway.sock").write_text("not a socket file name only\n", "utf-8")
+            sock_path = home / "gateway.loop-tick.sock"
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(sock_path))
+            fifo = home / "cron" / "events.fifo"
+            os.mkfifo(fifo)
+            cache = home / "cache"
+            cache.mkdir()
+            large = cache / "blob.bin"
+            chunk = b"\0" * (1024 * 1024)
+            with large.open("wb") as handle:
+                for _ in range(200):
+                    handle.write(chunk)
+            marker = home / "keep-me.txt"
+            marker.write_text("untouched\n", "utf-8")
+
+            source = root / "source"
+            (source / "memories").mkdir(parents=True)
+            (source / "memories" / "MEMORY.md").write_text("keep\n§\nnew\n", "utf-8")
+
+            script = root / "cycle.py"
+            script.write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import hermes_merge, hermes_sync\n"
+                "home = Path(sys.argv[2])\n"
+                "source = Path(sys.argv[3])\n"
+                "work = Path(sys.argv[4])\n"
+                "hermes_merge.merge_shared_tree(source, home)\n"
+                "hermes_sync.pack_snapshot(home, work)\n",
+                "utf-8",
+            )
+            work = root / "work"
+            work.mkdir()
+            proc = subprocess.Popen(
+                [sys.executable, str(script), str(Path(__file__).resolve().parent), str(home), str(source), str(work)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            peak_kb = 0
+            while proc.poll() is None:
+                try:
+                    status = Path(f"/proc/{proc.pid}/status").read_text("utf-8")
+                except OSError:
+                    break
+                for line in status.splitlines():
+                    if line.startswith("VmHWM:"):
+                        peak_kb = max(peak_kb, int(line.split()[1]))
+                time.sleep(0.02)
+            stdout, stderr = proc.communicate()
+            server.close()
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertGreater(peak_kb, 0)
+            self.assertLess(peak_kb, 300 * 1024)
+            self.assertTrue(sock_path.exists())
+            self.assertTrue(fifo.exists())
+            self.assertEqual(marker.read_text("utf-8"), "untouched\n")
+            self.assertTrue(large.is_file())
+            self.assertEqual(large.stat().st_size, 200 * 1024 * 1024)
+            self.assertIn("new", (home / "memories" / "MEMORY.md").read_text("utf-8"))
+            packed = work / "snapshot.tar.zst"
+            extracted = root / "extracted"
+            hermes_sync.extract_snapshot(packed, extracted)
+            self.assertFalse((extracted / "cache").exists())
+            self.assertFalse((extracted / "cron" / "ticker.lock").exists())
+            self.assertFalse((extracted / "cron" / "heartbeat").exists())
+            self.assertFalse((extracted / "cron" / "events.fifo").exists())
+            self.assertFalse((extracted / "gateway.loop-tick.sock").exists())
 
 
 if __name__ == "__main__":
