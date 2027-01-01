@@ -74,8 +74,8 @@ def _should_skip(rel: Path, is_dir: bool) -> bool:
 
 def cmd_backup(hermes_home: Path, out_enc: Path) -> None:
     if not hermes_home.exists():
-        print(f"[backup] {hermes_home} does not exist; nothing to back up.", file=sys.stderr)
-        sys.exit(1)
+        print(f"[backup] {hermes_home} does not exist; nothing to back up.")
+        return
 
     out_enc.parent.mkdir(parents=True, exist_ok=True)
 

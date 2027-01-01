@@ -35,8 +35,6 @@ jobs:
         with:
           sparse-checkout: |
             scripts/runner
-            cli-config.yaml.example
-          sparse-checkout-cone-mode: false
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -44,8 +42,17 @@ jobs:
           node-version: "22"
 
       - name: Install tunnel agent ws dependency
-        working-directory: scripts/runner
-        run: npm install --no-save --no-fund --no-audit ws@8.18.0
+        run: |
+          set -euo pipefail
+          # Install outside the repo so npm does not inherit the root
+          # package.json engines (Node >=26 / pnpm-only). ESM ignores NODE_PATH,
+          # so copy the agent next to its isolated node_modules.
+          TUNNEL_DIR="$RUNNER_TEMP/tunnel"
+          mkdir -p "$TUNNEL_DIR"
+          cp scripts/runner/tunnel-agent.mjs "$TUNNEL_DIR/tunnel-agent.mjs"
+          cd "$TUNNEL_DIR"
+          npm init -y >/dev/null
+          npm install --no-fund --no-audit ws@8.18.0
 
       - name: Validate required secrets
         env:
@@ -129,7 +136,15 @@ jobs:
             if ! docker run --rm --entrypoint cat nousresearch/hermes-agent:main \
                 /opt/hermes/cli-config.yaml.example > "$SEED_CONFIG"; then
               echo "Could not extract config template from the image; using the repository example."
+              if [ ! -f cli-config.yaml.example ]; then
+                echo "::error::cli-config.yaml.example is missing from the checkout and the image template could not be extracted."
+                exit 1
+              fi
               cp cli-config.yaml.example "$SEED_CONFIG"
+            fi
+            if [ ! -s "$SEED_CONFIG" ]; then
+              echo "::error::Hermes config template is empty."
+              exit 1
             fi
           fi
 
@@ -167,8 +182,9 @@ jobs:
           HERMES_LOCAL_PORT: "9120"
         run: |
           set -euo pipefail
-          # Start outbound tunnel agent immediately so Gateway sees BOOTSTRAPPING state
-          node scripts/runner/tunnel-agent.mjs &
+          # Start outbound tunnel agent immediately so Gateway sees BOOTSTRAPPING state.
+          # GATEWAY_URL is https://...; the agent upgrades it to wss://.../_tunnel.
+          node "$RUNNER_TEMP/tunnel/tunnel-agent.mjs" &
           AGENT_PID=$!
 
           # Build docker env args without printing any secret values
@@ -190,14 +206,28 @@ jobs:
           # --network host: the tunnel agent runs on the runner and reaches
           # Hermes at 127.0.0.1:9120. With host networking, a loopback bind
           # inside the container is the runner loopback (not published).
-          docker run -d --name hermes-live \
+          if ! docker run -d --name hermes-live \
             --network host \
             --env-file "$ENV_FILE" \
             -v "$RUNNER_TEMP/hermes-data:/opt/data" \
             nousresearch/hermes-agent:main \
-            gateway run
+            gateway run; then
+            echo "::error::Failed to start the Hermes container."
+            kill "$AGENT_PID" 2>/dev/null || true
+            rm -f "$ENV_FILE"
+            exit 1
+          fi
 
           rm -f "$ENV_FILE"
+
+          # Give the gateway a moment to boot, then fail fast if the container died.
+          sleep 8
+          if [ "$(docker inspect -f '{{.State.Running}}' hermes-live 2>/dev/null || echo false)" != "true" ]; then
+            echo "::error::Hermes container is not running after startup."
+            docker logs hermes-live || true
+            kill "$AGENT_PID" 2>/dev/null || true
+            exit 1
+          fi
 
           # Wait for tunnel-agent to exit (idle timeout, max runtime, or admin shutdown)
           set +e
@@ -218,12 +248,15 @@ jobs:
           set -euo pipefail
           docker stop -t 15 hermes-live 2>/dev/null || true
           docker rm -f hermes-live 2>/dev/null || true
-          if [ -d "$RUNNER_TEMP/hermes-data" ]; then
-            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/hermes-data"
+          HOME_DIR="$RUNNER_TEMP/hermes-data"
+          if [ -f "$HOME_DIR/config.yaml" ] || [ -f "$HOME_DIR/.env" ] || [ -f "$HOME_DIR/state.db" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$HOME_DIR"
             mkdir -p "$RUNNER_TEMP/backup-out"
             python3 scripts/runner/state_backup.py backup \
-              --home "$RUNNER_TEMP/hermes-data" \
+              --home "$HOME_DIR" \
               --out "$RUNNER_TEMP/backup-out/hermes-state.enc"
+          else
+            echo "No Hermes state to back up."
           fi
 
       - name: Upload encrypted state artifact (90-day retention)
@@ -233,7 +266,7 @@ jobs:
           name: hermes-state-backup
           path: ${{ runner.temp }}/backup-out/hermes-state.enc
           retention-days: 90
-          if-no-files-found: warn
+          if-no-files-found: ignore
 
       - name: Prune older backup artifacts (keep newest 3)
         if: always()

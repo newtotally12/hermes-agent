@@ -169,7 +169,8 @@ export function createTunnelAgent(config = {}) {
         },
         (res) => {
           res.resume();
-          resolve(res.statusCode >= 200 && res.statusCode < 500);
+          // 503 gateway_not_ready is returned while the Webapp is still booting.
+          resolve(res.statusCode >= 200 && res.statusCode < 300);
         }
       );
       req.on("error", () => resolve(false));
