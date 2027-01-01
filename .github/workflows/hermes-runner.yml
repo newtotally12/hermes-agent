@@ -54,6 +54,15 @@ jobs:
           npm init -y >/dev/null
           npm install --no-fund --no-audit ws@8.18.0
 
+          # Mid-job artifact upload uses the Actions toolkit. Install it beside
+          # the uploader so the periodic backup loop can replace this run's snapshot.
+          ARTIFACT_DIR="$RUNNER_TEMP/artifact"
+          mkdir -p "$ARTIFACT_DIR"
+          cp scripts/runner/upload_artifact.mjs "$ARTIFACT_DIR/upload_artifact.mjs"
+          cd "$ARTIFACT_DIR"
+          npm init -y >/dev/null
+          npm install --no-fund --no-audit @actions/artifact@6.3.1
+
       - name: Validate required secrets
         env:
           GATEWAY_URL: ${{ secrets.GATEWAY_URL }}
@@ -87,7 +96,7 @@ jobs:
           command -v gh >/dev/null || { echo "::error::gh CLI is required to restore state artifacts."; exit 1; }
           mkdir -p "$RUNNER_TEMP/hermes-data" "$RUNNER_TEMP/backup-in"
           # Fetch newest non-expired hermes-state-backup artifact (if any)
-          ARTIFACT_ID=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=10" \
+          ARTIFACT_ID=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=100" \
             --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[0].id // empty')
           if [ -n "$ARTIFACT_ID" ]; then
             echo "Found encrypted state artifact id=$ARTIFACT_ID; downloading..."
@@ -184,6 +193,10 @@ jobs:
           MAX_RUNTIME_MINUTES: "330"
           HERMES_LOCAL_HOST: "127.0.0.1"
           HERMES_LOCAL_PORT: "9120"
+          HERMES_BACKUP_KEY: ${{ secrets.HERMES_BACKUP_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HERMES_ARTIFACT_UPLOADER: ${{ runner.temp }}/artifact/upload_artifact.mjs
         run: |
           set -euo pipefail
           # Start outbound tunnel agent immediately so Gateway sees BOOTSTRAPPING state.
@@ -239,12 +252,30 @@ jobs:
             exit 1
           fi
 
+          # Snapshot every 30 minutes while Hermes keeps running. The loop
+          # writes hermes-state.enc and replaces this run's artifact in place,
+          # because a run may hold only one artifact of a given name.
+          STOP_FILE="$RUNNER_TEMP/periodic-backup.stop"
+          rm -f "$STOP_FILE"
+          mkdir -p "$RUNNER_TEMP/backup-periodic"
+          python3 scripts/runner/periodic_backup.py loop \
+            --home "$RUNNER_TEMP/hermes-data" \
+            --out "$RUNNER_TEMP/backup-periodic/hermes-state.enc" \
+            --stop-file "$STOP_FILE" \
+            --interval 1800 &
+          BACKUP_PID=$!
+
           # Wait for tunnel-agent to exit (idle timeout, max runtime, or admin shutdown)
           set +e
           wait "$AGENT_PID"
           AGENT_EXIT=$?
           set -e
           echo "Tunnel agent exited with code $AGENT_EXIT"
+
+          # Stop the periodic loop before the final backup so the shutdown
+          # snapshot is the newest artifact.
+          touch "$STOP_FILE"
+          wait "$BACKUP_PID" || true
 
           # Gracefully stop Hermes container so SQLite WAL checkpoints cleanly before backup
           docker stop -t 20 hermes-live || true
@@ -289,6 +320,7 @@ jobs:
           path: ${{ runner.temp }}/backup-out/hermes-state.enc
           retention-days: 90
           if-no-files-found: ignore
+          overwrite: true
 
       - name: Prune older backup artifacts (keep newest 3)
         if: always()
@@ -297,7 +329,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          OLD_IDS=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=30" \
+          OLD_IDS=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=100" \
             --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[3:] | .[].id')
           for id in $OLD_IDS; do
             echo "Deleting old backup artifact id=$id"

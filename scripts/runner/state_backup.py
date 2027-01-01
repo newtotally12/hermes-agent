@@ -80,7 +80,7 @@ def _should_skip(rel: Path, is_dir: bool) -> bool:
     return False
 
 
-def cmd_backup(hermes_home: Path, out_enc: Path) -> None:
+def cmd_backup(hermes_home: Path, out_enc: Path, *, live: bool = False) -> None:
     if not hermes_home.exists():
         print(f"[backup] {hermes_home} does not exist; nothing to back up.")
         return
@@ -110,14 +110,23 @@ def cmd_backup(hermes_home: Path, out_enc: Path) -> None:
                 dst = stage / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if fname.endswith(".db"):
-                    try:
-                        _checkpoint_sqlite(src)
-                    except sqlite3.DatabaseError as exc:
-                        print(f"[backup] WAL checkpoint skipped for {rel}: {exc}", file=sys.stderr)
+                    # A live snapshot must not checkpoint a database the container is writing.
+                    # The online backup API copies a consistent view, including WAL pages.
+                    if not live:
+                        try:
+                            _checkpoint_sqlite(src)
+                        except sqlite3.DatabaseError as exc:
+                            print(f"[backup] WAL checkpoint skipped for {rel}: {exc}", file=sys.stderr)
                     try:
                         _copy_sqlite_consistent(src, dst)
                     except sqlite3.DatabaseError:
+                        if live:
+                            print(f"[backup] Live SQLite backup failed for {rel}.", file=sys.stderr)
+                            sys.exit(1)
                         shutil.copy2(src, dst)
+                elif live and (fname.endswith(".db-wal") or fname.endswith(".db-shm")):
+                    # The online backup already folded committed WAL pages into the copied database.
+                    continue
                 else:
                     shutil.copy2(src, dst)
                 if fname.endswith(".db-wal") or fname.endswith(".db-shm"):
@@ -186,6 +195,11 @@ def main() -> None:
     p_b = sub.add_parser("backup")
     p_b.add_argument("--home", required=True, type=Path)
     p_b.add_argument("--out", required=True, type=Path)
+    p_b.add_argument(
+        "--live",
+        action="store_true",
+        help="Snapshot while Hermes keeps running: SQLite online backup, no WAL checkpoint.",
+    )
 
     p_r = sub.add_parser("restore")
     p_r.add_argument("--in", dest="in_path", required=True, type=Path)
@@ -193,7 +207,7 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.cmd == "backup":
-        cmd_backup(args.home, args.out)
+        cmd_backup(args.home, args.out, live=bool(args.live))
     else:
         cmd_restore(args.in_path, args.home)
 
