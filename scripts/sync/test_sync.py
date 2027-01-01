@@ -332,6 +332,39 @@ class BinaryAndRecipientTests(unittest.TestCase):
             )
             self.assertEqual(republished["content_sha256"], first_content)
 
+    def test_noop_cycle_exits_quickly_without_repacking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "aria.key"
+            pub = _age_key(key)
+            bare = _init_state_remote(root, [pub])
+            home = root / "home"
+            (home / "memories").mkdir(parents=True)
+            (home / "memories" / "MEMORY.md").write_text("steady\n", "utf-8")
+            state_dir = root / "state"
+            state_dir.mkdir()
+            (state_dir / "age.key").write_text(key.read_text("utf-8"), "utf-8")
+            args = argparse.Namespace(
+                home=home,
+                instance="aria",
+                state_dir=state_dir,
+                repo=str(bare),
+                ssh_key=root / "unused",
+                dry_run=False,
+            )
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            started = time.monotonic()
+            self.assertEqual(hermes_sync.sync_once(args), 0)
+            self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_status_ports_prefer_config_webapp_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "config.yaml").write_text("webapp:\n  enabled: true\n  port: 9333\n", "utf-8")
+            ports = hermes_sync.status_ports(home)
+            self.assertEqual(ports[0], 9333)
+            self.assertIn(9120, ports)
+
 
 class HomeSafetyTests(unittest.TestCase):
     def test_sockets_fifos_locks_and_unrelated_cache_are_ignored(self) -> None:

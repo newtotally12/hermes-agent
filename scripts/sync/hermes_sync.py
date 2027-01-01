@@ -43,6 +43,7 @@ from hermes_merge import (  # noqa: E402
 )
 
 MAX_SNAPSHOT_BYTES = 95 * 1024 * 1024
+ZSTD_LEVEL = "3"
 SNAPSHOT_NAMES = ("memories", "skills", "cron", "sessions", "course", "SOUL.md", "profile.yaml", "state.db")
 STATE_BRANCH = "state"
 MAIN_BRANCH = "main"
@@ -342,7 +343,7 @@ def pack_snapshot(home: Path, work: Path) -> tuple[Path, dict, str]:
     _run_pipeline(
         [
             ["tar", "-cf", "-", "-C", str(stage), "."],
-            ["zstd", "-19", "-q", "-c"],
+            ["zstd", f"-{ZSTD_LEVEL}", "-q", "-c"],
         ],
         stdout_path=zst_path,
     )
@@ -397,7 +398,7 @@ def encrypt_staged_snapshot(stage: Path, recipients: list[str], dest: Path) -> N
     _run_pipeline(
         [
             ["tar", "-cf", "-", "-C", str(stage), "."],
-            ["zstd", "-19", "-q", "-c"],
+            ["zstd", f"-{ZSTD_LEVEL}", "-q", "-c"],
             command,
         ],
     )
@@ -539,6 +540,85 @@ def process_imports(repo: Path, main_sha: str, home: Path, identity: Path, state
     return changed
 
 
+def local_fingerprint(home: Path) -> str:
+    """Cheap change token: synced path mtimes/sizes plus state.db data_version."""
+    digest = hashlib.sha256()
+    names = ("memories", "skills", "cron", "sessions", "course", "SOUL.md", "profile.yaml", "state.db")
+    for name in names:
+        root = home / name
+        if not root.exists():
+            digest.update(f"{name}:missing\n".encode())
+            continue
+        if root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                dirnames.sort()
+                for filename in sorted(filenames):
+                    path = Path(dirpath) / filename
+                    try:
+                        info = path.lstat()
+                    except OSError:
+                        continue
+                    rel = path.relative_to(home).as_posix()
+                    digest.update(f"{rel}:{info.st_size}:{info.st_mtime_ns}\n".encode())
+        else:
+            info = root.stat()
+            digest.update(f"{name}:{info.st_size}:{info.st_mtime_ns}\n".encode())
+    db = home / "state.db"
+    if db.is_file():
+        for suffix in ("", "-wal", "-shm"):
+            path = home / f"state.db{suffix}"
+            if path.exists():
+                info = path.stat()
+                digest.update(f"state.db{suffix}:{info.st_size}:{info.st_mtime_ns}\n".encode())
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            try:
+                version = conn.execute("PRAGMA data_version").fetchone()[0]
+            finally:
+                conn.close()
+            digest.update(f"data_version:{version}\n".encode())
+        except sqlite3.Error:
+            digest.update(b"data_version:unreadable\n")
+    return digest.hexdigest()
+
+
+def ls_remote_heads(url: str, env: dict) -> dict[str, str]:
+    result = run(
+        git_cmd("ls-remote", url, "refs/heads/main", "refs/heads/state"),
+        env=env,
+        check=False,
+    )
+    heads: dict[str, str] = {}
+    if result.returncode != 0:
+        return heads
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+            heads[parts[1][len("refs/heads/") :]] = parts[0]
+    return heads
+
+
+def status_ports(home: Path) -> list[int]:
+    """Ports that may serve /api/status, from config.yaml first."""
+    ports: list[int] = []
+    config = home / "config.yaml"
+    text = config.read_text("utf-8", errors="replace") if config.is_file() else ""
+    section = ""
+    for raw in text.splitlines():
+        if raw and not raw.startswith((" ", "\t")) and raw.rstrip().endswith(":"):
+            section = raw.split(":", 1)[0].strip()
+            continue
+        stripped = raw.strip()
+        if stripped.startswith("port:"):
+            value = stripped.split(":", 1)[1].strip().strip("\"'")
+            if value.isdigit() and section in {"webapp", "dashboard", "api_server", "gateway"}:
+                ports.append(int(value))
+    for fallback in (9120, 9119, 8642):
+        if fallback not in ports:
+            ports.append(fallback)
+    return ports
+
+
 def sync_once(args: argparse.Namespace) -> int:
     state_dir = args.state_dir
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -556,6 +636,25 @@ def sync_once(args: argparse.Namespace) -> int:
         reason = redact((exc.stderr or exc.stdout or str(exc)).strip(), env)
         print(f"::warning::State repo clone failed: {reason}", flush=True)
         return 1 if args.dry_run else 0
+
+    local_state_path = state_dir / "sync-state.json"
+    local_state = load_state(local_state_path)
+    if not args.dry_run:
+        fingerprint = local_fingerprint(args.home)
+        heads = ls_remote_heads(url, env)
+        previous_noop = local_state.get("noop") if isinstance(local_state.get("noop"), dict) else {}
+        if (
+            heads.get("state")
+            and previous_noop.get("state") == heads.get("state")
+            and previous_noop.get("main") == heads.get("main")
+            and previous_noop.get("fingerprint") == fingerprint
+        ):
+            log("No remote or local changes since the last successful cycle.")
+            (state_dir / "last-cycle.json").write_text(
+                json.dumps({"changed": {}}, indent=2) + "\n",
+                "utf-8",
+            )
+            return 0
 
     main_sha = fetch_branch(repo, MAIN_BRANCH, env)
     if not main_sha:
@@ -578,9 +677,6 @@ def sync_once(args: argparse.Namespace) -> int:
             return 1
         log("Dry run: age identity parsed; no snapshot was pushed.")
         return 0
-    local_state_path = state_dir / "sync-state.json"
-    local_state = load_state(local_state_path)
-
     pulled_snapshots = None
     pull_tmp = None
     if state_sha:
@@ -641,52 +737,63 @@ def sync_once(args: argparse.Namespace) -> int:
 
     content_sha = ""
     recip_sha = recipients_digest(recipients)
-    with tempfile.TemporaryDirectory(prefix="hermes-push-") as tmp:
-        work = Path(tmp)
-        packed, counts, content_sha = pack_snapshot(args.home, work)
-        previous = {}
-        if pulled_snapshots is not None:
-            own_meta = pulled_snapshots / "snapshots" / f"{args.instance}.json"
-            if own_meta.is_file():
-                try:
-                    previous = json.loads(own_meta.read_bytes().decode("utf-8"))
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    previous = {}
-        unchanged = (
-            previous.get("content_sha256") == content_sha
-            and previous.get("recipients_sha256") == recip_sha
-        )
-        if unchanged:
-            log(f"Snapshot for {args.instance} is unchanged and recipients match; not republishing.")
-        else:
-            encrypted = work / f"{args.instance}.tar.age"
-            encrypt_staged_snapshot(work / "stage", recipients, encrypted)
-            size = encrypted.stat().st_size
-            if size > MAX_SNAPSHOT_BYTES:
-                raise RuntimeError(f"snapshot is {size} bytes; GitHub rejects files over 100MB and this sync stops at 95MB")
-            digest = sha256_file(encrypted)
-            meta = {
-                "instance": args.instance,
-                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "sha256": digest,
-                "content_sha256": content_sha,
-                "recipients_sha256": recip_sha,
-                "bytes": size,
-                "counts": counts,
-                "processed_imports": sorted(set(local_state.get("imports", []))),
-            }
-            meta_path = work / f"{args.instance}.json"
-            meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", "utf-8")
-            publish_state_branch(
-                repo,
-                {
-                    f"snapshots/{args.instance}.tar.age": encrypted,
-                    f"snapshots/{args.instance}.json": meta_path,
-                },
-                env,
+    previous = {}
+    if pulled_snapshots is not None:
+        own_meta = pulled_snapshots / "snapshots" / f"{args.instance}.json"
+        if own_meta.is_file():
+            try:
+                previous = json.loads(own_meta.read_bytes().decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                previous = {}
+    local_unchanged = local_fingerprint(args.home) == fingerprint
+    if local_unchanged and previous.get("recipients_sha256") == recip_sha and previous.get("content_sha256"):
+        log(f"Local content and recipients for {args.instance} are unchanged; not repacking.")
+        published_state = state_sha
+    else:
+        with tempfile.TemporaryDirectory(prefix="hermes-push-") as tmp:
+            work = Path(tmp)
+            packed, counts, content_sha = pack_snapshot(args.home, work)
+            unchanged = (
+                previous.get("content_sha256") == content_sha
+                and previous.get("recipients_sha256") == recip_sha
             )
-            log(f"Published {args.instance} snapshot bytes={size} sha256={digest}")
+            published_state = state_sha
+            if unchanged:
+                log(f"Snapshot for {args.instance} is unchanged and recipients match; not republishing.")
+            else:
+                encrypted = work / f"{args.instance}.tar.age"
+                encrypt_staged_snapshot(work / "stage", recipients, encrypted)
+                size = encrypted.stat().st_size
+                if size > MAX_SNAPSHOT_BYTES:
+                    raise RuntimeError(f"snapshot is {size} bytes; GitHub rejects files over 100MB and this sync stops at 95MB")
+                digest = sha256_file(encrypted)
+                meta = {
+                    "instance": args.instance,
+                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "sha256": digest,
+                    "content_sha256": content_sha,
+                    "recipients_sha256": recip_sha,
+                    "bytes": size,
+                    "counts": counts,
+                    "processed_imports": sorted(set(local_state.get("imports", []))),
+                }
+                meta_path = work / f"{args.instance}.json"
+                meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", "utf-8")
+                published_state = publish_state_branch(
+                    repo,
+                    {
+                        f"snapshots/{args.instance}.tar.age": encrypted,
+                        f"snapshots/{args.instance}.json": meta_path,
+                    },
+                    env,
+                )
+                log(f"Published {args.instance} snapshot bytes={size} sha256={digest}")
 
+    local_state["noop"] = {
+        "main": main_sha,
+        "state": published_state or "",
+        "fingerprint": local_fingerprint(args.home),
+    }
     save_state(local_state_path, local_state)
     (state_dir / "last-cycle.json").write_text(
         json.dumps({"changed": local_state.get("changed", {})}, indent=2) + "\n",

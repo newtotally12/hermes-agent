@@ -49,6 +49,9 @@ Description=Hermes two-instance state sync
 
 [Service]
 Type=oneshot
+Nice=10
+CPUQuota=50%
+TimeoutStartSec=15min
 Environment=HERMES_SYNC_HOME=$SYNC_HOME
 Environment=HERMES_HOME=${HERMES_HOME:-$HOME/.hermes}
 ExecStart=$APP_DIR/scripts/sync/vps_cycle.sh
@@ -67,6 +70,26 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+ensure_user_bus() {
+  local err
+  err=$(mktemp)
+  if systemctl --user show-environment >/dev/null 2>"$err"; then
+    rm -f "$err"
+    return 0
+  fi
+  if grep -q "Failed to connect to bus" "$err"; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+    rm -f "$err"
+    systemctl --user show-environment >/dev/null
+    return 0
+  fi
+  cat "$err" >&2
+  rm -f "$err"
+  return 1
+}
+
+ensure_user_bus
 systemctl --user daemon-reload
 systemctl --user enable --now hermes-sync.timer
 
