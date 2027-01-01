@@ -228,7 +228,49 @@ test("max runtime while busy sets resumeAfterShutdown on STOPPING status", async
       .find((info) => info.state === "STOPPING");
     assert.ok(stopping);
     assert.equal(stopping.busy, true);
+    assert.equal(stopping.busyConfirmed, true);
     assert.equal(stopping.resumeAfterShutdown, true);
+  } finally {
+    agent.stop();
+    await gateway.close();
+    await hermes.close();
+  }
+});
+
+test("max runtime with unreadable status does not set resumeAfterShutdown", async () => {
+  process.env.HERMES_DASHBOARD_SESSION_TOKEN = "session-token";
+  const hermes = await startHermes({
+    status: { gateway_running: true, gateway_state: "running" },
+    sessions: [],
+    jobs: [],
+  });
+  const gateway = await startGateway();
+  let shutdownReason = null;
+  const warnings = [];
+  const agent = createTunnelAgent({
+    gatewayUrl: `http://127.0.0.1:${gateway.port}`,
+    sharedSecret: "secret",
+    runId: "max-unreadable",
+    hermesPort: hermes.port,
+    healthPollMs: 40,
+    idleTimeoutMs: 0,
+    maxRuntimeMs: 180,
+    logger: { log() {}, warn(msg) { warnings.push(String(msg)); } },
+    onShutdownRequested: (reason) => {
+      shutdownReason = reason;
+    },
+  });
+  try {
+    await waitFor(() => shutdownReason === "max-runtime", 2000);
+    const stopping = gateway.frames
+      .filter((frame) => frame.type === 0x01)
+      .map((frame) => JSON.parse(frame.payload.toString("utf8")))
+      .find((info) => info.state === "STOPPING");
+    assert.ok(stopping);
+    assert.equal(stopping.busy, true);
+    assert.equal(stopping.busyConfirmed, false);
+    assert.equal(stopping.resumeAfterShutdown, false);
+    assert.ok(warnings.some((msg) => msg.includes("unreadable")));
   } finally {
     agent.stop();
     await gateway.close();

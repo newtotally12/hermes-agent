@@ -248,6 +248,7 @@ export function createTunnelAgent(config = {}) {
   }
 
   let hermesBusy = false;
+  let busyConfirmed = false;
   let resumeAfterShutdown = false;
   const cronDueSoonMs = 5 * 60_000;
 
@@ -263,6 +264,7 @@ export function createTunnelAgent(config = {}) {
         runId,
         activeStreams,
         busy: hermesBusy,
+        busyConfirmed,
         resumeAfterShutdown,
       })
     );
@@ -332,24 +334,24 @@ export function createTunnelAgent(config = {}) {
   async function probeHermesWork() {
     const status = await hermesGetJson("/api/status");
     if (!status || (status.gateway_busy === undefined && status.active_agents === undefined)) {
-      return { busy: true, readable: false, reason: "status_unreadable" };
+      return { busy: true, confirmed: false, readable: false, reason: "status_unreadable" };
     }
     if (status.gateway_busy === true || Number(status.active_agents) > 0) {
-      return { busy: true, readable: true, reason: "gateway_busy" };
+      return { busy: true, confirmed: true, readable: true, reason: "gateway_busy" };
     }
 
     const sessionsBody = await hermesGetJson("/api/sessions?limit=50&order=recent");
     if (!sessionsBody || !Array.isArray(sessionsBody.sessions)) {
-      return { busy: true, readable: false, reason: "sessions_unreadable" };
+      return { busy: true, confirmed: false, readable: false, reason: "sessions_unreadable" };
     }
     if (sessionsBody.sessions.some((row) => row && row.turn_started_at)) {
-      return { busy: true, readable: true, reason: "session_turn" };
+      return { busy: true, confirmed: true, readable: true, reason: "session_turn" };
     }
 
     const cronBody = await hermesGetJson("/api/cron/jobs?profile=all");
     const jobs = Array.isArray(cronBody) ? cronBody : Array.isArray(cronBody?.jobs) ? cronBody.jobs : null;
     if (!jobs) {
-      return { busy: true, readable: false, reason: "cron_unreadable" };
+      return { busy: true, confirmed: false, readable: false, reason: "cron_unreadable" };
     }
     const now = Date.now();
     const cronSoon = jobs.some((job) => {
@@ -357,8 +359,8 @@ export function createTunnelAgent(config = {}) {
       const next = parseTimeMs(job.next_run_at);
       return next !== null && next <= now + cronDueSoonMs;
     });
-    if (cronSoon) return { busy: true, readable: true, reason: "cron_due_soon" };
-    return { busy: false, readable: true, reason: "idle" };
+    if (cronSoon) return { busy: true, confirmed: true, readable: true, reason: "cron_due_soon" };
+    return { busy: false, confirmed: false, readable: true, reason: "idle" };
   }
 
   function probeHermes() {
@@ -660,7 +662,13 @@ export function createTunnelAgent(config = {}) {
       sendStatus();
     }
 
-    const work = hermesReady ? await probeHermesWork() : { busy: false, readable: true, reason: "not_ready" };
+    const work = hermesReady
+      ? await probeHermesWork()
+      : { busy: false, confirmed: false, readable: true, reason: "not_ready" };
+    if (!work.readable) {
+      logger.warn(`[agent] Hermes work signal unreadable (${work.reason}); treating as busy without confirming resume`);
+    }
+    busyConfirmed = Boolean(work.confirmed);
     if (work.busy !== hermesBusy) {
       hermesBusy = work.busy;
       logger.log(`[agent] Hermes work state -> ${hermesBusy ? "busy" : "idle"} (${work.reason})`);
@@ -680,10 +688,15 @@ export function createTunnelAgent(config = {}) {
     }
 
     if (maxRuntimeMs > 0 && now - startedAt >= maxRuntimeMs) {
-      if (hermesBusy) {
+      if (busyConfirmed) {
         resumeAfterShutdown = true;
         logger.log(
-          `[agent] Max runtime (${Math.round(maxRuntimeMs / 60_000)}m) reached while Hermes is still busy (${work.reason}); shutting down for backup`
+          `[agent] Max runtime (${Math.round(maxRuntimeMs / 60_000)}m) reached while Hermes confirmed busy (${work.reason}); shutting down for backup`
+        );
+      } else if (hermesBusy) {
+        resumeAfterShutdown = false;
+        logger.log(
+          `[agent] Max runtime (${Math.round(maxRuntimeMs / 60_000)}m) reached while Hermes work was unconfirmed (${work.reason}); shutting down for backup without resume`
         );
       } else {
         logger.log(`[agent] Max runtime (${Math.round(maxRuntimeMs / 60_000)}m) reached; shutting down cleanly for backup`);
