@@ -27,6 +27,7 @@ jobs:
         with:
           sparse-checkout: |
             scripts/runner
+            scripts/sync
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -74,7 +75,7 @@ jobs:
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/backup-verify"
-          python3 scripts/runner/state_backup.py restore \
+          python3 "$GITHUB_WORKSPACE/scripts/runner/state_backup.py" restore \
             --in "$RUNNER_TEMP/backup-import/hermes-state.enc" \
             --home "$RUNNER_TEMP/backup-verify"
           echo "Backup decrypted successfully."
