@@ -35,6 +35,7 @@ jobs:
         with:
           sparse-checkout: |
             scripts/runner
+            scripts/sync
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -174,7 +175,27 @@ jobs:
             echo "::error::No Hermes Webapp auth provider configured! Set HERMES_DASHBOARD_SESSION_TOKEN, HERMES_DASHBOARD_OAUTH_CLIENT_ID, or HERMES_DASHBOARD_BASIC_AUTH_USERNAME/PASSWORD_HASH."
             exit 1
           fi
-          sudo chown -R 10000:10000 "$DATA_DIR"
+          sudo chown -R "$(id -u):$(id -g)" "$DATA_DIR"
+
+      - name: Sync shared Hermes state
+        env:
+          STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
+          STATE_AGE_KEY: ${{ secrets.STATE_AGE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${STATE_REPO_TOKEN:-}" ] || [ -z "${STATE_AGE_KEY:-}" ]; then
+            echo "::warning::STATE_REPO_TOKEN or STATE_AGE_KEY is unset; skipping shared state sync."
+            exit 0
+          fi
+          if ! command -v age >/dev/null || ! command -v zstd >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq age zstd
+          fi
+          python3 scripts/sync/hermes_sync.py \
+            --home "$RUNNER_TEMP/hermes-data" \
+            --instance github \
+            --state-dir "$RUNNER_TEMP/hermes-sync"
+          sudo chown -R 10000:10000 "$RUNNER_TEMP/hermes-data"
 
       - name: Start Hermes container and outbound secure tunnel
         env:
@@ -197,6 +218,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HERMES_ARTIFACT_UPLOADER: ${{ runner.temp }}/artifact/upload_artifact.mjs
+          STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
+          STATE_AGE_KEY: ${{ secrets.STATE_AGE_KEY }}
         run: |
           set -euo pipefail
           # Start outbound tunnel agent immediately so Gateway sees BOOTSTRAPPING state.
@@ -265,6 +288,25 @@ jobs:
             --interval 1800 &
           BACKUP_PID=$!
 
+          # Pull-merge-push every 15 minutes while the container keeps running.
+          SYNC_STOP="$RUNNER_TEMP/hermes-sync.stop"
+          rm -f "$SYNC_STOP"
+          (
+            while [ ! -f "$SYNC_STOP" ]; do
+              sleep 900
+              [ -f "$SYNC_STOP" ] && break
+              if [ -n "${STATE_REPO_TOKEN:-}" ] && [ -n "${STATE_AGE_KEY:-}" ]; then
+                sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/hermes-data" || true
+                python3 scripts/sync/hermes_sync.py \
+                  --home "$RUNNER_TEMP/hermes-data" \
+                  --instance github \
+                  --state-dir "$RUNNER_TEMP/hermes-sync" || echo "Periodic state sync failed."
+                sudo chown -R 10000:10000 "$RUNNER_TEMP/hermes-data" || true
+              fi
+            done
+          ) &
+          SYNC_PID=$!
+
           # Wait for tunnel-agent to exit (idle timeout, max runtime, or admin shutdown)
           set +e
           wait "$AGENT_PID"
@@ -275,7 +317,9 @@ jobs:
           # Stop the periodic loop before the final backup so the shutdown
           # snapshot is the newest artifact.
           touch "$STOP_FILE"
+          touch "$SYNC_STOP"
           wait "$BACKUP_PID" || true
+          wait "$SYNC_PID" || true
 
           # Gracefully stop Hermes container so SQLite WAL checkpoints cleanly before backup
           docker stop -t 20 hermes-live || true
@@ -285,6 +329,8 @@ jobs:
         if: always()
         env:
           HERMES_BACKUP_KEY: ${{ secrets.HERMES_BACKUP_KEY }}
+          STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
+          STATE_AGE_KEY: ${{ secrets.STATE_AGE_KEY }}
         run: |
           set -euo pipefail
           # Stop the container first so SQLite can checkpoint WAL into state.db.
@@ -298,6 +344,12 @@ jobs:
           # The home is owned by UID 10000 after docker run and is not
           # traversable by the runner user until it is chowned back.
           sudo chown -R "$(id -u):$(id -g)" "$HOME_DIR"
+          if [ -n "${STATE_REPO_TOKEN:-}" ] && [ -n "${STATE_AGE_KEY:-}" ]; then
+            python3 scripts/sync/hermes_sync.py \
+              --home "$HOME_DIR" \
+              --instance github \
+              --state-dir "$RUNNER_TEMP/hermes-sync" || echo "::warning::Shutdown state sync failed; artifact backup will still run."
+          fi
           if [ -f "$HOME_DIR/config.yaml" ] || [ -f "$HOME_DIR/.env" ] || [ -f "$HOME_DIR/state.db" ]; then
             mkdir -p "$RUNNER_TEMP/backup-out"
             python3 scripts/runner/state_backup.py backup \

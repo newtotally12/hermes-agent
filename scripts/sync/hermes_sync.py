@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Pull, merge, and publish encrypted Hermes state for one instance.
+
+Snapshots live on the ``state`` branch of the private state repo. Each publish
+rebuilds that branch as a single orphan commit containing every instance's
+current snapshot. Secrets, decrypted archives, config.yaml, .env, and auth.json
+are never printed or synced.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+SYNC_DIR = Path(__file__).resolve().parent
+RUNNER_DIR = SYNC_DIR.parent / "runner"
+if str(SYNC_DIR) not in sys.path:
+    sys.path.insert(0, str(SYNC_DIR))
+if str(RUNNER_DIR) not in sys.path:
+    sys.path.insert(0, str(RUNNER_DIR))
+
+from hermes_merge import ImportSummary, merge_shared_tree  # noqa: E402
+
+MAX_SNAPSHOT_BYTES = 95 * 1024 * 1024
+SNAPSHOT_NAMES = ("memories", "skills", "cron", "sessions", "course", "SOUL.md", "profile.yaml", "state.db")
+STATE_BRANCH = "state"
+MAIN_BRANCH = "main"
+
+
+def log(message: str) -> None:
+    print(f"[sync] {message}", flush=True)
+
+
+def run(command: list[str], *, cwd: Path | None = None, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(command, cwd=cwd, env=env, check=check, capture_output=True, text=True)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class SyncLock:
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = self.path.open("a+")
+        fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.handle:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            self.handle.close()
+
+
+def git_env(token: str | None, ssh_key: Path | None) -> dict:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if ssh_key:
+        env["GIT_SSH_COMMAND"] = f"ssh -i {ssh_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+    if token:
+        askpass = Path(env.get("HERMES_SYNC_ASKPASS") or "")
+        if not askpass:
+            askpass = Path(tempfile.gettempdir()) / f"hermes-sync-askpass-{os.getpid()}.sh"
+            askpass.write_text("#!/bin/sh\nprintf '%s\\n' \"$STATE_REPO_TOKEN\"\n", "utf-8")
+            askpass.chmod(0o700)
+            env["HERMES_SYNC_ASKPASS"] = str(askpass)
+        env["STATE_REPO_TOKEN"] = token
+        env["GIT_ASKPASS"] = str(askpass)
+        env["GIT_USERNAME"] = "x-access-token"
+    return env
+
+
+def repo_url(raw: str, token: str | None) -> str:
+    if token and raw.startswith("https://github.com/"):
+        return "https://x-access-token@" + raw[len("https://") :]
+    return raw
+
+
+def ensure_clone(url: str, dest: Path, env: dict) -> None:
+    if (dest / ".git").is_dir():
+        run(["git", "remote", "set-url", "origin", url], cwd=dest, env=env)
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        shutil.rmtree(dest)
+    # Partial clone: the legacy import blob is about 21 MB and is fetched only when needed.
+    run(["git", "clone", "--filter=blob:none", "--no-checkout", url, str(dest)], env=env)
+
+
+def fetch_branch(repo: Path, branch: str, env: dict) -> str | None:
+    result = run(["git", "fetch", "origin", branch], cwd=repo, env=env, check=False)
+    if result.returncode != 0:
+        return None
+    sha = run(["git", "rev-parse", f"origin/{branch}"], cwd=repo, env=env, check=False)
+    if sha.returncode != 0:
+        return None
+    return sha.stdout.strip()
+
+
+def checkout_paths(repo: Path, ref: str, paths: list[str], dest: Path, env: dict) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for rel in paths:
+        shown = run(["git", "show", f"{ref}:{rel}"], cwd=repo, env=env, check=False)
+        if shown.returncode != 0:
+            continue
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # git show text mode would corrupt binary snapshots; use checkout instead.
+    run(["git", "checkout", ref, "--", *paths], cwd=repo, env=env, check=False)
+    for rel in paths:
+        source = repo / rel
+        if source.exists():
+            target = dest / rel
+            if source.is_dir():
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.copytree(source, target)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+
+
+def list_tree(repo: Path, ref: str, prefix: str, env: dict) -> list[str]:
+    result = run(["git", "ls-tree", "-r", "--name-only", ref, prefix], cwd=repo, env=env, check=False)
+    if result.returncode != 0:
+        return []
+    return [line for line in result.stdout.splitlines() if line]
+
+
+def read_recipients(repo: Path, ref: str, env: dict) -> list[str]:
+    result = run(["git", "show", f"{ref}:recipients.txt"], cwd=repo, env=env, check=False)
+    if result.returncode != 0:
+        raise RuntimeError("recipients.txt is missing on the state repo main branch")
+    keys = []
+    for line in result.stdout.splitlines():
+        item = line.strip()
+        if item and not item.startswith("#"):
+            keys.append(item)
+    if not keys:
+        raise RuntimeError("recipients.txt has no age public keys")
+    return keys
+
+
+def write_identity(state_dir: Path) -> Path:
+    existing = state_dir / "age.key"
+    env_key = (os.environ.get("STATE_AGE_KEY") or "").strip()
+    if env_key:
+        existing.write_text(env_key + "\n", "utf-8")
+        existing.chmod(0o600)
+    if not existing.is_file():
+        raise RuntimeError("age identity is missing")
+    return existing
+
+
+def age_decrypt(identity: Path, source: Path, dest: Path) -> None:
+    result = subprocess.run(
+        ["age", "-d", "-i", str(identity), "-o", str(dest), str(source)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError("age decrypt failed")
+
+
+def age_encrypt(recipients: list[str], source: Path, dest: Path) -> None:
+    command = ["age", "-o", str(dest)]
+    for key in recipients:
+        command.extend(["-r", key])
+    command.append(str(source))
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError("age encrypt failed")
+
+
+def _copy_sqlite(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    source = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
+    try:
+        dest = sqlite3.connect(str(dst))
+        try:
+            source.backup(dest)
+        finally:
+            dest.close()
+    finally:
+        source.close()
+
+
+def build_snapshot_tree(home: Path, stage: Path) -> dict[str, int]:
+    counts = {"files": 0, "skills": 0, "memory_files": 0, "cron_jobs": 0, "sessions": 0}
+    for name in SNAPSHOT_NAMES:
+        source = home / name
+        if not source.exists():
+            continue
+        dest = stage / name
+        if source.is_dir():
+            for path in source.rglob("*"):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                rel = path.relative_to(home)
+                target = stage / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if path.suffix == ".db":
+                    _copy_sqlite(path, target)
+                elif path.name.endswith(".db-wal") or path.name.endswith(".db-shm"):
+                    continue
+                else:
+                    shutil.copy2(path, target)
+                counts["files"] += 1
+        elif source.suffix == ".db":
+            _copy_sqlite(source, dest)
+            counts["files"] += 1
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest)
+            counts["files"] += 1
+    skills = stage / "skills"
+    if skills.is_dir():
+        counts["skills"] = sum(1 for path in skills.rglob("SKILL.md") if path.is_file())
+    memories = stage / "memories"
+    if memories.is_dir():
+        counts["memory_files"] = sum(1 for path in memories.rglob("*") if path.is_file())
+    jobs = stage / "cron" / "jobs.json"
+    if jobs.is_file():
+        try:
+            payload = json.loads(jobs.read_text("utf-8"))
+            rows = payload.get("jobs", payload) if isinstance(payload, dict) else payload
+            counts["cron_jobs"] = len(rows) if isinstance(rows, list) else 0
+        except json.JSONDecodeError:
+            counts["cron_jobs"] = 0
+    db = stage / "state.db"
+    if db.is_file():
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            counts["sessions"] = int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
+        except sqlite3.DatabaseError:
+            counts["sessions"] = 0
+        finally:
+            conn.close()
+    return counts
+
+
+def pack_snapshot(home: Path, work: Path) -> tuple[Path, dict]:
+    stage = work / "stage"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir()
+    counts = build_snapshot_tree(home, stage)
+    tar_path = work / "snapshot.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        tf.add(stage, arcname=".")
+    zst_path = work / "snapshot.tar.zst"
+    subprocess.run(["zstd", "-19", "-q", "-f", "-o", str(zst_path), str(tar_path)], check=True)
+    return zst_path, counts
+
+
+def extract_snapshot(zst_path: Path, dest: Path) -> None:
+    tar_path = dest.parent / (dest.name + ".tar")
+    subprocess.run(["zstd", "-d", "-q", "-f", "-o", str(tar_path), str(zst_path)], check=True)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, "r") as tf:
+        dest_resolved = dest.resolve()
+        for member in tf.getmembers():
+            if member.issym() or member.islnk():
+                continue
+            target = (dest / member.name).resolve()
+            if not str(target).startswith(str(dest_resolved)):
+                raise RuntimeError("snapshot member escaped destination")
+            tf.extract(member, dest)
+
+
+def load_state(path: Path) -> dict:
+    if not path.is_file():
+        return {"merged": {}, "imports": []}
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except json.JSONDecodeError:
+        return {"merged": {}, "imports": []}
+    data.setdefault("merged", {})
+    data.setdefault("imports", [])
+    data.setdefault("skipped_imports", [])
+    return data
+
+
+def save_state(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", "utf-8")
+
+
+def publish_state_branch(repo: Path, files: dict[str, Path], env: dict, retries: int = 5) -> str:
+    """Replace branch ``state`` with one orphan commit containing ``files``.
+
+    ``files`` maps repo-relative paths to local files. On a non-fast-forward,
+    fetch, rebuild, and retry. Returns the pushed commit sha.
+    """
+    last_error = ""
+    for attempt in range(1, retries + 1):
+        remote_sha = fetch_branch(repo, STATE_BRANCH, env)
+        with tempfile.TemporaryDirectory(prefix="hermes-state-publish-") as tmp:
+            tree = Path(tmp) / "tree"
+            tree.mkdir()
+            if remote_sha:
+                names = list_tree(repo, remote_sha, "snapshots", env)
+                checkout_paths(repo, remote_sha, names, tree, env)
+            for rel, source in files.items():
+                target = tree / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+            run(["git", "checkout", "--orphan", f"publish-{attempt}-{os.getpid()}-{time.time_ns()}"], cwd=repo, env=env)
+            run(["git", "rm", "-rf", "--ignore-unmatch", "."], cwd=repo, env=env, check=False)
+            for path in tree.rglob("*"):
+                if path.is_file():
+                    dest = repo / path.relative_to(tree)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, dest)
+            run(["git", "add", "-A"], cwd=repo, env=env)
+            run(
+                ["git", "-c", "user.name=hermes-sync", "-c", "user.email=hermes-sync@localhost", "commit", "-m", "state snapshot"],
+                cwd=repo,
+                env=env,
+            )
+            lease = f"--force-with-lease=refs/heads/{STATE_BRANCH}:{remote_sha or ''}"
+            pushed = run(["git", "push", lease, "origin", f"HEAD:refs/heads/{STATE_BRANCH}"], cwd=repo, env=env, check=False)
+            if pushed.returncode == 0:
+                return run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip()
+            last_error = "non-fast-forward" if "non-fast-forward" in (pushed.stderr + pushed.stdout) or "stale info" in (pushed.stderr + pushed.stdout) else "push failed"
+            log(f"State publish retry {attempt}: {last_error}")
+    raise RuntimeError(f"could not publish state branch: {last_error}")
+
+
+def process_imports(repo: Path, main_sha: str, home: Path, identity: Path, state: dict, instance: str, env: dict) -> bool:
+    names = [name for name in list_tree(repo, main_sha, "imports", env) if name.endswith(".age")]
+    changed = False
+    state.setdefault("skipped_imports", [])
+    for name in sorted(names):
+        import_id = Path(name).name
+        if import_id in state["imports"] or import_id in state["skipped_imports"]:
+            continue
+        with tempfile.TemporaryDirectory(prefix="hermes-import-") as tmp:
+            tmp_path = Path(tmp)
+            encrypted = tmp_path / "import.age"
+            # Partial clone fetches this blob on demand instead of the whole history.
+            blob = subprocess.run(["git", "show", f"{main_sha}:{name}"], cwd=repo, env=env, capture_output=True)
+            if blob.returncode != 0:
+                raise RuntimeError(f"could not read import {import_id}")
+            encrypted.write_bytes(blob.stdout)
+            plain = tmp_path / "import.tar"
+            try:
+                age_decrypt(identity, encrypted, plain)
+            except RuntimeError:
+                state["skipped_imports"].append(import_id)
+                log(f"Skipping import {import_id}: this instance cannot decrypt it.")
+                continue
+            extracted = tmp_path / "extracted"
+            extracted.mkdir()
+            with tarfile.open(plain, "r:*") as tf:
+                extracted_resolved = extracted.resolve()
+                for member in tf.getmembers():
+                    if member.issym() or member.islnk():
+                        continue
+                    target = (extracted / member.name).resolve()
+                    if not str(target).startswith(str(extracted_resolved)):
+                        raise RuntimeError("import member escaped destination")
+                    tf.extract(member, extracted)
+            from import_legacy import _find_root, merge_legacy
+
+            # Runner may add missing .env keys. VPS sync never imports credentials or config.
+            merge_legacy(
+                _find_root(extracted),
+                home,
+                include_credentials=(instance == "github"),
+                include_config=False,
+            )
+        state["imports"].append(import_id)
+        changed = True
+        log(f"Merged import {import_id}")
+    return changed
+
+
+def sync_once(args: argparse.Namespace) -> int:
+    state_dir = args.state_dir
+    state_dir.mkdir(parents=True, exist_ok=True)
+    token = (os.environ.get("STATE_REPO_TOKEN") or "").strip() or None
+    ssh_key = args.ssh_key
+    if not token and not ssh_key:
+        log("No state repo credentials yet; skipping sync.")
+        return 0
+    env = git_env(token, ssh_key)
+    url = repo_url(args.repo, token)
+    repo = state_dir / "repo"
+    try:
+        ensure_clone(url, repo, env)
+    except subprocess.CalledProcessError:
+        log("State repo is not reachable yet; skipping sync.")
+        return 0
+
+    main_sha = fetch_branch(repo, MAIN_BRANCH, env)
+    if not main_sha:
+        log("State repo main branch is not reachable yet; skipping sync.")
+        return 0
+    state_sha = fetch_branch(repo, STATE_BRANCH, env)
+    identity = write_identity(state_dir)
+    recipients = read_recipients(repo, main_sha, env)
+    local_state_path = state_dir / "sync-state.json"
+    local_state = load_state(local_state_path)
+
+    pulled_snapshots = None
+    pull_tmp = None
+    if state_sha:
+        snapshot_files = list_tree(repo, state_sha, "snapshots", env)
+        pull_tmp = tempfile.TemporaryDirectory(prefix="hermes-pull-")
+        pulled_snapshots = Path(pull_tmp.name) / "pulled"
+        checkout_paths(repo, state_sha, snapshot_files, pulled_snapshots, env)
+        snap_dir = pulled_snapshots / "snapshots"
+        if snap_dir.is_dir():
+            for meta_path in sorted(snap_dir.glob("*.json")):
+                if meta_path.name == f"{args.instance}.json":
+                    continue
+                meta = json.loads(meta_path.read_text("utf-8"))
+                for import_id in meta.get("processed_imports") or []:
+                    if import_id not in local_state["imports"]:
+                        local_state["imports"].append(import_id)
+                        log(f"Import {import_id} already processed by {meta.get('instance') or meta_path.stem}")
+
+    process_imports(repo, main_sha, args.home, identity, local_state, args.instance, env)
+
+    if state_sha and pulled_snapshots is not None:
+        with tempfile.TemporaryDirectory(prefix="hermes-merge-") as tmp:
+            pulled = pulled_snapshots
+            for meta_path in sorted((pulled / "snapshots").glob("*.json")) if (pulled / "snapshots").is_dir() else []:
+                instance = meta_path.name[: -len(".json")]
+                if instance == args.instance:
+                    continue
+                meta = json.loads(meta_path.read_text("utf-8"))
+                digest = str(meta.get("sha256") or "")
+                if digest and local_state["merged"].get(instance) == digest:
+                    continue
+                age_path = pulled / "snapshots" / f"{instance}.tar.age"
+                if not age_path.is_file():
+                    continue
+                plain = Path(tmp) / f"{instance}.tar.zst"
+                age_decrypt(identity, age_path, plain)
+                extracted = Path(tmp) / f"{instance}-tree"
+                extract_snapshot(plain, extracted)
+                summary = merge_shared_tree(extracted, args.home, ImportSummary())
+                log(summary.render().replace("[import]", "[sync]"))
+                changed = local_state.setdefault("changed", {})
+                for category in ("skills", "memories"):
+                    bucket = summary.categories.get(category)
+                    if bucket and (bucket.added or bucket.conflicts_resolved):
+                        changed[category] = True
+                if digest:
+                    local_state["merged"][instance] = digest
+                log(f"Merged snapshot from {instance}")
+
+    with tempfile.TemporaryDirectory(prefix="hermes-push-") as tmp:
+        work = Path(tmp)
+        packed, counts = pack_snapshot(args.home, work)
+        encrypted = work / f"{args.instance}.tar.age"
+        age_encrypt(recipients, packed, encrypted)
+        size = encrypted.stat().st_size
+        if size > MAX_SNAPSHOT_BYTES:
+            raise RuntimeError(f"snapshot is {size} bytes; GitHub rejects files over 100MB and this sync stops at 95MB")
+        digest = sha256_file(encrypted)
+        meta = {
+            "instance": args.instance,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sha256": digest,
+            "bytes": size,
+            "counts": counts,
+            "processed_imports": sorted(set(local_state.get("imports", []))),
+        }
+        meta_path = work / f"{args.instance}.json"
+        meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", "utf-8")
+        publish_state_branch(
+            repo,
+            {
+                f"snapshots/{args.instance}.tar.age": encrypted,
+                f"snapshots/{args.instance}.json": meta_path,
+            },
+            env,
+        )
+        log(f"Published {args.instance} snapshot bytes={size} sha256={digest}")
+
+    save_state(local_state_path, local_state)
+    (state_dir / "last-cycle.json").write_text(
+        json.dumps({"changed": local_state.get("changed", {})}, indent=2) + "\n",
+        "utf-8",
+    )
+    local_state["changed"] = {}
+    save_state(local_state_path, local_state)
+    if pull_tmp is not None:
+        pull_tmp.cleanup()
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Sync one Hermes instance with the shared state repo")
+    parser.add_argument("--home", required=True, type=Path)
+    parser.add_argument("--instance", required=True, choices=("github", "aria"))
+    parser.add_argument("--state-dir", required=True, type=Path)
+    parser.add_argument("--repo", default="https://github.com/newtotally12/hermes-state.git")
+    parser.add_argument("--ssh-key", type=Path, default=None)
+    args = parser.parse_args()
+    lock_path = args.state_dir / "sync.lock"
+    try:
+        with SyncLock(lock_path):
+            raise SystemExit(sync_once(args))
+    except Exception as exc:
+        log(f"Sync failed: {type(exc).__name__}: {exc}")
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
