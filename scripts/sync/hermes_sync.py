@@ -46,6 +46,8 @@ MAX_SNAPSHOT_BYTES = 95 * 1024 * 1024
 ZSTD_LEVEL = "3"
 VPS_INTERVAL_SEC = 4 * 60
 VPS_REMOTE_CHECK_SEC = 30 * 60
+TOMBSTONE_TTL_SEC = 90 * 24 * 60 * 60
+TOMBSTONE_NAME = ".hermes-session-sync.json"
 SNAPSHOT_NAMES = ("memories", "skills", "cron", "sessions", "course", "SOUL.md", "profile.yaml", "state.db")
 STATE_BRANCH = "state"
 MAIN_BRANCH = "main"
@@ -339,6 +341,9 @@ def pack_snapshot(home: Path, work: Path) -> tuple[Path, dict, str]:
         shutil.rmtree(stage)
     stage.mkdir()
     counts = build_snapshot_tree(home, stage)
+    tombstone_src = home / TOMBSTONE_NAME
+    if tombstone_src.is_file():
+        shutil.copy2(tombstone_src, stage / TOMBSTONE_NAME)
     # Hash file bytes, not the tar. Directory mtimes change on every pack.
     content_sha = _hash_tree(stage)
     zst_path = work / "snapshot.tar.zst"
@@ -666,6 +671,160 @@ def _vps_idle_exit(args: argparse.Namespace, local_state: dict, local_state_path
     return False
 
 
+def _session_ids(home: Path) -> set[str]:
+    db = home / "state.db"
+    if not db.is_file():
+        return set()
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
+    try:
+        return {str(row[0]) for row in conn.execute("SELECT id FROM sessions")}
+    except sqlite3.Error:
+        return set()
+    finally:
+        conn.close()
+
+
+def _load_tombstone_state(path: Path) -> dict:
+    if not path.is_file():
+        return {"known_ids": [], "tombstones": []}
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {"known_ids": [], "tombstones": []}
+    if not isinstance(data, dict):
+        return {"known_ids": [], "tombstones": []}
+    data.setdefault("known_ids", [])
+    data.setdefault("tombstones", [])
+    return data
+
+
+def _union_tombstones(*groups: list) -> list[dict]:
+    merged: dict[str, float] = {}
+    cutoff = time.time() - TOMBSTONE_TTL_SEC
+    for group in groups:
+        for item in group or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            session_id = str(item["id"])
+            try:
+                deleted_at = float(item.get("deleted_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if deleted_at < cutoff:
+                continue
+            previous = merged.get(session_id)
+            merged[session_id] = deleted_at if previous is None else min(previous, deleted_at)
+    return [{"id": session_id, "deleted_at": merged[session_id]} for session_id in sorted(merged)]
+
+
+def _save_tombstone_state(home: Path, state_dir: Path, known_ids: set[str], tombstones: list[dict]) -> None:
+    payload = {"known_ids": sorted(known_ids), "tombstones": tombstones}
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    for path in (home / TOMBSTONE_NAME, state_dir / TOMBSTONE_NAME):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, "utf-8")
+
+
+def _session_activity(home: Path, session_id: str) -> float | None:
+    db = home / "state.db"
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(last_activity_at, started_at) FROM sessions WHERE id=?",
+            (session_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row or row[0] is None:
+        return None
+    return float(row[0])
+
+
+def delete_chat_session(home: Path, session_id: str) -> bool:
+    """Delete one chat through Hermes' session deletion path."""
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    try:
+        from persistence_assembly import open_persistence, profile_scope
+        from session_retention import after_sessions_removed
+    except ImportError:
+        from_store = False
+    else:
+        from_store = True
+    if from_store:
+        with open_persistence(profile_scope(home=home), eager=True) as store:
+            removed = store.sessions.delete(
+                session_id,
+                refuse_guarded=True,
+                media_root=str(home / "media"),
+            )
+            after_sessions_removed(
+                store,
+                home,
+                removed,
+                reason="delete",
+                primary=session_id,
+                sessions_dir=home / "sessions",
+            )
+        return bool(removed)
+    hermes = shutil.which("hermes")
+    if hermes:
+        env = os.environ.copy()
+        env["HERMES_HOME"] = str(home)
+        result = subprocess.run(
+            [hermes, "sessions", "delete", session_id, "--yes"],
+            env=env,
+            capture_output=True,
+        )
+        return result.returncode == 0
+    if shutil.which("docker"):
+        image = os.environ.get("HERMES_IMAGE", "nousresearch/hermes-agent:main")
+        running = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", "hermes-live"],
+            capture_output=True,
+            text=True,
+        )
+        if running.returncode == 0 and running.stdout.strip() == "true":
+            command = ["docker", "exec", "-e", "HERMES_HOME=/opt/data", "hermes-live", "hermes", "sessions", "delete", session_id, "--yes"]
+        else:
+            command = [
+                "docker", "run", "--rm",
+                "-v", f"{home}:/opt/data",
+                "-e", "HERMES_HOME=/opt/data",
+                image,
+                "hermes", "sessions", "delete", session_id, "--yes",
+            ]
+        result = subprocess.run(command, capture_output=True)
+        return result.returncode == 0
+    log(f"Could not delete tombstoned session {session_id}: Hermes deletion path unavailable")
+    return False
+
+
+def apply_tombstones(home: Path, tombstones: list[dict]) -> list[dict]:
+    """Delete tombstoned chats unless they were modified locally after deleted_at."""
+    kept = []
+    present = _session_ids(home)
+    for item in tombstones:
+        session_id = item["id"]
+        if session_id not in present:
+            kept.append(item)
+            continue
+        activity = _session_activity(home, session_id)
+        if activity is not None and activity > float(item["deleted_at"]):
+            log(f"Kept session modified after deletion: {session_id}")
+            continue
+        if delete_chat_session(home, session_id):
+            log(f"Deleted tombstoned session {session_id}")
+            kept.append(item)
+        else:
+            log(f"Tombstoned session still present: {session_id}")
+            kept.append(item)
+    return kept
+
+
 def sync_once(args: argparse.Namespace) -> int:
     state_dir = args.state_dir
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -753,6 +912,25 @@ def sync_once(args: argparse.Namespace) -> int:
 
     process_imports(repo, main_sha, args.home, identity, local_state, args.instance, env)
 
+    tombstone_state = _load_tombstone_state(args.home / TOMBSTONE_NAME)
+    if not tombstone_state["known_ids"] and not tombstone_state["tombstones"]:
+        tombstone_state = _load_tombstone_state(state_dir / TOMBSTONE_NAME)
+    known_ids = {str(item) for item in tombstone_state.get("known_ids") or []}
+    tombstones = _union_tombstones(tombstone_state.get("tombstones") or [])
+    current_ids = _session_ids(args.home)
+    if known_ids:
+        deleted_at = time.time()
+        for session_id in sorted(known_ids - current_ids):
+            tombstones = _union_tombstones(tombstones, [{"id": session_id, "deleted_at": deleted_at}])
+            log(f"Recorded deleted session {session_id}")
+    if pulled_snapshots is not None and (pulled_snapshots / "snapshots").is_dir():
+        for meta_path in sorted((pulled_snapshots / "snapshots").glob("*.json")):
+            try:
+                meta = json.loads(meta_path.read_bytes().decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            tombstones = _union_tombstones(tombstones, meta.get("tombstones") or [])
+
     if state_sha and pulled_snapshots is not None:
         with tempfile.TemporaryDirectory(prefix="hermes-merge-") as tmp:
             pulled = pulled_snapshots
@@ -777,7 +955,16 @@ def sync_once(args: argparse.Namespace) -> int:
                 except RuntimeError:
                     log(f"Skipping snapshot from {instance}: this instance cannot decrypt it.")
                     continue
-                summary = merge_shared_tree(extracted, args.home, ImportSummary())
+                peer_tombstones = extracted / TOMBSTONE_NAME
+                if peer_tombstones.is_file():
+                    tombstones = _union_tombstones(tombstones, _load_tombstone_state(peer_tombstones).get("tombstones") or [])
+                tombstones = apply_tombstones(args.home, tombstones)
+                summary = merge_shared_tree(
+                    extracted,
+                    args.home,
+                    ImportSummary(),
+                    {item["id"] for item in tombstones},
+                )
                 log(summary.render().replace("[import]", "[sync]"))
                 changed = local_state.setdefault("changed", {})
                 for category in ("skills", "memories"):
@@ -787,6 +974,10 @@ def sync_once(args: argparse.Namespace) -> int:
                 if digest:
                     local_state["merged"][instance] = digest
                 log(f"Merged snapshot from {instance}")
+
+    tombstones = apply_tombstones(args.home, tombstones)
+    tombstone_ids = {item["id"] for item in tombstones}
+    _save_tombstone_state(args.home, state_dir, _session_ids(args.home) - tombstone_ids, tombstones)
 
     content_sha = ""
     recip_sha = recipients_digest(recipients)
@@ -832,6 +1023,7 @@ def sync_once(args: argparse.Namespace) -> int:
                     "bytes": size,
                     "counts": counts,
                     "processed_imports": sorted(set(local_state.get("imports", []))),
+                    "tombstones": tombstones,
                 }
                 meta_path = work / f"{args.instance}.json"
                 meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", "utf-8")

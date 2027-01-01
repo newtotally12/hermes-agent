@@ -407,6 +407,71 @@ class BinaryAndRecipientTests(unittest.TestCase):
             self.assertEqual(published["vps"]["published_fingerprint"], hermes_sync.local_fingerprint(home))
             self.assertNotEqual(published["noop"]["state"], before_change)
 
+    def test_deleted_session_stays_deleted_across_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key_a = root / "a.key"
+            key_b = root / "b.key"
+            pub_a = _age_key(key_a)
+            pub_b = _age_key(key_b)
+            bare = _init_state_remote(root, [pub_a, pub_b])
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from test_state_merge import add_message, add_session, build_db
+
+            def make_home(name: str) -> Path:
+                home = root / name
+                home.mkdir()
+                conn = build_db(home / "state.db")
+                conn.close()
+                return home
+
+            home_a = make_home("home-a")
+            home_b = make_home("home-b")
+            conn = __import__("sqlite3").connect(home_a / "state.db")
+            add_session(conn, "chat-1", "keep")
+            conn.commit()
+            add_message(conn, "chat-1", "hello", "uid-1")
+            conn.close()
+
+            def sync(home: Path, instance: str, key: Path) -> None:
+                state_dir = root / f"state-{instance}"
+                state_dir.mkdir(exist_ok=True)
+                (state_dir / "age.key").write_text(key.read_text("utf-8"), "utf-8")
+                args = argparse.Namespace(
+                    home=home,
+                    instance=instance,
+                    state_dir=state_dir,
+                    repo=str(bare),
+                    ssh_key=root / "unused",
+                    dry_run=False,
+                    idle_pause=False,
+                )
+                self.assertEqual(hermes_sync.sync_once(args), 0)
+
+            sync(home_a, "github", key_a)
+            sync(home_b, "aria", key_b)
+            conn = __import__("sqlite3").connect(home_b / "state.db")
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM sessions WHERE id='chat-1'").fetchone())
+            conn.close()
+
+            self.assertTrue(hermes_sync.delete_chat_session(home_a, "chat-1"))
+            sync(home_a, "github", key_a)
+            sync(home_b, "aria", key_b)
+            for home in (home_a, home_b):
+                conn = __import__("sqlite3").connect(home / "state.db")
+                self.assertIsNone(conn.execute("SELECT 1 FROM sessions WHERE id='chat-1'").fetchone())
+                conn.close()
+
+            sync(home_b, "aria", key_b)
+            sync(home_a, "github", key_a)
+            sync(home_b, "aria", key_b)
+            for home in (home_a, home_b):
+                conn = __import__("sqlite3").connect(home / "state.db")
+                self.assertIsNone(conn.execute("SELECT 1 FROM sessions WHERE id='chat-1'").fetchone())
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages WHERE session_id='chat-1'").fetchone()[0], 0)
+                conn.close()
+
     def test_status_ports_prefer_config_webapp_port(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

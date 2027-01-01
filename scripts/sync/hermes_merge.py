@@ -443,13 +443,15 @@ def merge_cron(legacy_cron: Path, home: Path, summary: ImportSummary) -> None:
                 bucket.added += 1
 
 
-def merge_sessions_dir(legacy_sessions: Path, home: Path, summary: ImportSummary) -> None:
+def merge_sessions_dir(legacy_sessions: Path, home: Path, summary: ImportSummary, tombstones: set[str] | None = None) -> None:
     bucket = summary.bucket("sessions")
     if not legacy_sessions.is_dir():
         return
     target = home / "sessions"
     target.mkdir(parents=True, exist_ok=True)
     for src in sorted(path for path in legacy_sessions.rglob("*") if is_copyable_file(path)):
+        if tombstones and any(session_id in src.name for session_id in tombstones):
+            continue
         dest = target / src.relative_to(legacy_sessions)
         dest.parent.mkdir(parents=True, exist_ok=True)
         if not dest.exists():
@@ -530,7 +532,7 @@ def _rebuild_fts(conn: sqlite3.Connection) -> None:
             conn.execute(f"INSERT INTO {_quote(table)}({_quote(table)}) VALUES('rebuild')")
 
 
-def _insert_new_messages(conn: sqlite3.Connection, summary_bucket: CategorySummary) -> dict[int, int]:
+def _insert_new_messages(conn: sqlite3.Connection, summary_bucket: CategorySummary, tombstones: set[str] | None = None) -> dict[int, int]:
     """Copy messages for sessions that are present locally, assigning new row ids.
 
     A message already represented by the same session_id and message_uid is skipped,
@@ -556,7 +558,7 @@ def _insert_new_messages(conn: sqlite3.Connection, summary_bucket: CategorySumma
         values = list(row[1:])
         record = dict(zip(columns, values))
         session_id = record.get("session_id")
-        if session_id not in local_sessions:
+        if session_id not in local_sessions or (tombstones and session_id in tombstones):
             summary_bucket.skipped_identical += 1
             continue
         uid = record.get("message_uid")
@@ -668,7 +670,7 @@ def _incoming_receipt(conn: sqlite3.Connection, session_id: str) -> str | None:
     return row[0]
 
 
-def _merge_sessions(conn: sqlite3.Connection, bucket: CategorySummary) -> None:
+def _merge_sessions(conn: sqlite3.Connection, bucket: CategorySummary, tombstones: set[str] | None = None) -> None:
     columns = [col for col in _columns(conn, "legacy", "sessions") if col in _columns(conn, "main", "sessions")]
     if "id" not in columns:
         return
@@ -681,6 +683,9 @@ def _merge_sessions(conn: sqlite3.Connection, bucket: CategorySummary) -> None:
         record = dict(zip(columns, row))
         session_id = str(record["id"])
         if session_id in existing:
+            skipped += 1
+            continue
+        if tombstones and session_id in tombstones:
             skipped += 1
             continue
         if session_id.startswith("local-") and _incoming_receipt(conn, session_id) is None:
@@ -697,7 +702,7 @@ def _merge_sessions(conn: sqlite3.Connection, bucket: CategorySummary) -> None:
     bucket.skipped_identical += skipped
 
 
-def _merge_receipts(conn: sqlite3.Connection, bucket: CategorySummary) -> None:
+def _merge_receipts(conn: sqlite3.Connection, bucket: CategorySummary, tombstones: set[str] | None = None) -> None:
     if "state_meta" not in set(_table_names(conn, "main")) or "state_meta" not in set(_table_names(conn, "legacy")):
         return
     local_sessions = {row[0] for row in conn.execute("SELECT id FROM main.sessions")}
@@ -709,7 +714,7 @@ def _merge_receipts(conn: sqlite3.Connection, bucket: CategorySummary) -> None:
         ).fetchall()
         for key, value in rows:
             session_id = key[len(prefix) :]
-            if session_id not in local_sessions:
+            if session_id not in local_sessions or (tombstones and session_id in tombstones):
                 continue
             if prefix == "gateway.local_policy.v1:" and not _receipt_valid(session_id, value):
                 continue
@@ -721,7 +726,7 @@ def _merge_receipts(conn: sqlite3.Connection, bucket: CategorySummary) -> None:
     bucket.added += added
 
 
-def merge_state_db(legacy_db: Path, home: Path, summary: ImportSummary) -> None:
+def merge_state_db(legacy_db: Path, home: Path, summary: ImportSummary, tombstones: set[str] | None = None) -> None:
     bucket = summary.bucket("state.db")
     if not legacy_db.is_file():
         return
@@ -773,17 +778,17 @@ def merge_state_db(legacy_db: Path, home: Path, summary: ImportSummary) -> None:
             if "system_prompts" in legacy_tables:
                 _merge_generic_table(conn, "system_prompts", {}, bucket)
             if "sessions" in legacy_tables:
-                _merge_sessions(conn, bucket)
+                _merge_sessions(conn, bucket, tombstones)
             for table in legacy_tables:
                 if table in {"system_prompts", "sessions", "messages", "tool_attempts", "state_meta"}:
                     continue
                 _merge_generic_table(conn, table, {}, bucket)
             id_map = {}
             if "messages" in target_tables and "messages" in set(_table_names(conn, "legacy")):
-                id_map = _insert_new_messages(conn, bucket)
+                id_map = _insert_new_messages(conn, bucket, tombstones)
             if "tool_attempts" in legacy_tables:
                 _merge_generic_table(conn, "tool_attempts", id_map, bucket)
-            _merge_receipts(conn, bucket)
+            _merge_receipts(conn, bucket, tombstones)
             _rebuild_fts(conn)
             conn.commit()
             conn.execute("DETACH DATABASE legacy")
@@ -996,7 +1001,7 @@ def _commit_staged_home(stage: Path, home: Path, extra_files: tuple[str, ...] = 
                 copy_regular_file(path, dest)
 
 
-def merge_shared_tree(source: Path, home: Path, summary: ImportSummary | None = None) -> ImportSummary:
+def merge_shared_tree(source: Path, home: Path, summary: ImportSummary | None = None, tombstones: set[str] | None = None) -> ImportSummary:
     """Merge syncable home content. Does not read or write config.yaml, .env, or auth.json.
 
     The merge runs against a copy of the home and is copied back only after every
@@ -1010,10 +1015,10 @@ def merge_shared_tree(source: Path, home: Path, summary: ImportSummary | None = 
         merge_skills(source / "skills", stage, summary)
         merge_memories(source / "memories", stage, summary)
         merge_cron(source / "cron", stage, summary)
-        merge_sessions_dir(source / "sessions", stage, summary)
+        merge_sessions_dir(source / "sessions", stage, summary, tombstones)
         merge_course(source / "course", stage, summary)
         merge_soul(source / "SOUL.md", stage, summary)
         merge_profile(source / "profile.yaml", stage, summary)
-        merge_state_db(source / "state.db", home, summary)
+        merge_state_db(source / "state.db", home, summary, tombstones)
         _commit_staged_home(stage, home)
     return summary
