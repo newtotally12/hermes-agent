@@ -1,0 +1,45 @@
+name: Hermes Sync Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check hermes-state clone and fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout sync scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/sync
+            scripts/runner
+
+      - name: Install age and zstd
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age zstd
+
+      - name: Dry-run state repo clone
+        env:
+          STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
+          STATE_AGE_KEY: ${{ secrets.STATE_AGE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${STATE_REPO_TOKEN:-}" ] || [ -z "${STATE_AGE_KEY:-}" ]; then
+            echo "::error::STATE_REPO_TOKEN and STATE_AGE_KEY are required."
+            exit 1
+          fi
+          HOME_DIR="$RUNNER_TEMP/hermes-sync-check-home"
+          STATE_DIR="$RUNNER_TEMP/hermes-sync-check"
+          mkdir -p "$HOME_DIR" "$STATE_DIR"
+          python3 "$GITHUB_WORKSPACE/scripts/sync/hermes_sync.py" \
+            --home "$HOME_DIR" \
+            --instance github \
+            --state-dir "$STATE_DIR" \
+            --dry-run

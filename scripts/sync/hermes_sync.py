@@ -42,8 +42,26 @@ def log(message: str) -> None:
     print(f"[sync] {message}", flush=True)
 
 
+def redact(text: str, env: dict | None = None) -> str:
+    redacted = text or ""
+    source = env or os.environ
+    for key in ("STATE_REPO_TOKEN", "STATE_AGE_KEY", "GITHUB_TOKEN", "GH_TOKEN"):
+        secret = (source.get(key) or "").strip()
+        if secret:
+            redacted = redacted.replace(secret, "***")
+    redacted = redacted.replace("x-access-token@", "x-access-token:***@")
+    return redacted
+
+
 def run(command: list[str], *, cwd: Path | None = None, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(command, cwd=cwd, env=env, check=check, capture_output=True, text=True)
+    result = subprocess.run(command, cwd=cwd, env=env, check=False, capture_output=True, text=True)
+    if check and result.returncode != 0:
+        log(f"git command failed ({result.returncode}): {redact(' '.join(command), env)}")
+        detail = redact((result.stderr or result.stdout or "").strip(), env)
+        if detail:
+            log(detail)
+        raise subprocess.CalledProcessError(result.returncode, command, result.stdout, result.stderr)
+    return result
 
 
 def sha256_file(path: Path) -> str:
@@ -74,15 +92,24 @@ class SyncLock:
 def git_env(token: str | None, ssh_key: Path | None) -> dict:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # actions/checkout writes github.com credentials into the workspace repo.
+    # A separate clone must not inherit that header or a global credential helper.
+    clean_config = Path(tempfile.gettempdir()) / f"hermes-sync-gitconfig-{os.getpid()}"
+    clean_config.write_text("", "utf-8")
+    env["GIT_CONFIG_GLOBAL"] = str(clean_config)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_COUNT"] = "2"
+    env["GIT_CONFIG_KEY_0"] = "http.extraheader"
+    env["GIT_CONFIG_VALUE_0"] = ""
+    env["GIT_CONFIG_KEY_1"] = "credential.helper"
+    env["GIT_CONFIG_VALUE_1"] = ""
     if ssh_key:
         env["GIT_SSH_COMMAND"] = f"ssh -i {ssh_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
     if token:
-        askpass = Path(env.get("HERMES_SYNC_ASKPASS") or "")
-        if not askpass:
-            askpass = Path(tempfile.gettempdir()) / f"hermes-sync-askpass-{os.getpid()}.sh"
-            askpass.write_text("#!/bin/sh\nprintf '%s\\n' \"$STATE_REPO_TOKEN\"\n", "utf-8")
-            askpass.chmod(0o700)
-            env["HERMES_SYNC_ASKPASS"] = str(askpass)
+        askpass = Path(tempfile.gettempdir()) / f"hermes-sync-askpass-{os.getpid()}.sh"
+        askpass.write_text("#!/bin/sh\nprintf '%s\\n' \"$STATE_REPO_TOKEN\"\n", "utf-8")
+        askpass.chmod(0o700)
+        env["HERMES_SYNC_ASKPASS"] = str(askpass)
         env["STATE_REPO_TOKEN"] = token
         env["GIT_ASKPASS"] = str(askpass)
         env["GIT_USERNAME"] = "x-access-token"
@@ -95,22 +122,29 @@ def repo_url(raw: str, token: str | None) -> str:
     return raw
 
 
+def git_cmd(*args: str) -> list[str]:
+    return ["git", "-c", "http.extraheader=", "-c", "credential.helper=", *args]
+
+
 def ensure_clone(url: str, dest: Path, env: dict) -> None:
     if (dest / ".git").is_dir():
-        run(["git", "remote", "set-url", "origin", url], cwd=dest, env=env)
+        run(git_cmd("remote", "set-url", "origin", url), cwd=dest, env=env)
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         shutil.rmtree(dest)
     # Partial clone: the legacy import blob is about 21 MB and is fetched only when needed.
-    run(["git", "clone", "--filter=blob:none", "--no-checkout", url, str(dest)], env=env)
+    # --no-checkout is valid when the default branch exists; hermes-state main does.
+    run(git_cmd("clone", "--filter=blob:none", "--no-checkout", url, str(dest)), env=env)
 
 
 def fetch_branch(repo: Path, branch: str, env: dict) -> str | None:
-    result = run(["git", "fetch", "origin", branch], cwd=repo, env=env, check=False)
+    result = run(git_cmd("fetch", "origin", branch), cwd=repo, env=env, check=False)
     if result.returncode != 0:
+        detail = redact((result.stderr or result.stdout or "").strip(), env)
+        log(f"Fetch of {branch} failed: {detail or 'no stderr'}")
         return None
-    sha = run(["git", "rev-parse", f"origin/{branch}"], cwd=repo, env=env, check=False)
+    sha = run(git_cmd("rev-parse", f"origin/{branch}"), cwd=repo, env=env, check=False)
     if sha.returncode != 0:
         return None
     return sha.stdout.strip()
@@ -119,13 +153,13 @@ def fetch_branch(repo: Path, branch: str, env: dict) -> str | None:
 def checkout_paths(repo: Path, ref: str, paths: list[str], dest: Path, env: dict) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for rel in paths:
-        shown = run(["git", "show", f"{ref}:{rel}"], cwd=repo, env=env, check=False)
+        shown = run(git_cmd("show", f"{ref}:{rel}"), cwd=repo, env=env, check=False)
         if shown.returncode != 0:
             continue
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         # git show text mode would corrupt binary snapshots; use checkout instead.
-    run(["git", "checkout", ref, "--", *paths], cwd=repo, env=env, check=False)
+    run(git_cmd("checkout", ref, "--", *paths), cwd=repo, env=env, check=False)
     for rel in paths:
         source = repo / rel
         if source.exists():
@@ -140,14 +174,14 @@ def checkout_paths(repo: Path, ref: str, paths: list[str], dest: Path, env: dict
 
 
 def list_tree(repo: Path, ref: str, prefix: str, env: dict) -> list[str]:
-    result = run(["git", "ls-tree", "-r", "--name-only", ref, prefix], cwd=repo, env=env, check=False)
+    result = run(git_cmd("ls-tree", "-r", "--name-only", ref, prefix), cwd=repo, env=env, check=False)
     if result.returncode != 0:
         return []
     return [line for line in result.stdout.splitlines() if line]
 
 
 def read_recipients(repo: Path, ref: str, env: dict) -> list[str]:
-    result = run(["git", "show", f"{ref}:recipients.txt"], cwd=repo, env=env, check=False)
+    result = run(git_cmd("show", f"{ref}:recipients.txt"), cwd=repo, env=env, check=False)
     if result.returncode != 0:
         raise RuntimeError("recipients.txt is missing on the state repo main branch")
     keys = []
@@ -324,23 +358,23 @@ def publish_state_branch(repo: Path, files: dict[str, Path], env: dict, retries:
                 target = tree / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
-            run(["git", "checkout", "--orphan", f"publish-{attempt}-{os.getpid()}-{time.time_ns()}"], cwd=repo, env=env)
-            run(["git", "rm", "-rf", "--ignore-unmatch", "."], cwd=repo, env=env, check=False)
+            run(git_cmd("checkout", "--orphan", f"publish-{attempt}-{os.getpid()}-{time.time_ns()}"), cwd=repo, env=env)
+            run(git_cmd("rm", "-rf", "--ignore-unmatch", "."), cwd=repo, env=env, check=False)
             for path in tree.rglob("*"):
                 if path.is_file():
                     dest = repo / path.relative_to(tree)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(path, dest)
-            run(["git", "add", "-A"], cwd=repo, env=env)
+            run(git_cmd("add", "-A"), cwd=repo, env=env)
             run(
-                ["git", "-c", "user.name=hermes-sync", "-c", "user.email=hermes-sync@localhost", "commit", "-m", "state snapshot"],
+                git_cmd("-c", "user.name=hermes-sync", "-c", "user.email=hermes-sync@localhost", "commit", "-m", "state snapshot"),
                 cwd=repo,
                 env=env,
             )
             lease = f"--force-with-lease=refs/heads/{STATE_BRANCH}:{remote_sha or ''}"
-            pushed = run(["git", "push", lease, "origin", f"HEAD:refs/heads/{STATE_BRANCH}"], cwd=repo, env=env, check=False)
+            pushed = run(git_cmd("push", lease, "origin", f"HEAD:refs/heads/{STATE_BRANCH}"), cwd=repo, env=env, check=False)
             if pushed.returncode == 0:
-                return run(["git", "rev-parse", "HEAD"], cwd=repo, env=env).stdout.strip()
+                return run(git_cmd("rev-parse", "HEAD"), cwd=repo, env=env).stdout.strip()
             last_error = "non-fast-forward" if "non-fast-forward" in (pushed.stderr + pushed.stdout) or "stale info" in (pushed.stderr + pushed.stdout) else "push failed"
             log(f"State publish retry {attempt}: {last_error}")
     raise RuntimeError(f"could not publish state branch: {last_error}")
@@ -358,7 +392,7 @@ def process_imports(repo: Path, main_sha: str, home: Path, identity: Path, state
             tmp_path = Path(tmp)
             encrypted = tmp_path / "import.age"
             # Partial clone fetches this blob on demand instead of the whole history.
-            blob = subprocess.run(["git", "show", f"{main_sha}:{name}"], cwd=repo, env=env, capture_output=True)
+            blob = subprocess.run(git_cmd("show", f"{main_sha}:{name}"), cwd=repo, env=env, capture_output=True)
             if blob.returncode != 0:
                 raise RuntimeError(f"could not read import {import_id}")
             encrypted.write_bytes(blob.stdout)
@@ -408,17 +442,32 @@ def sync_once(args: argparse.Namespace) -> int:
     repo = state_dir / "repo"
     try:
         ensure_clone(url, repo, env)
-    except subprocess.CalledProcessError:
-        log("State repo is not reachable yet; skipping sync.")
-        return 0
+    except subprocess.CalledProcessError as exc:
+        reason = redact((exc.stderr or exc.stdout or str(exc)).strip(), env)
+        print(f"::warning::State repo clone failed: {reason}", flush=True)
+        return 1 if args.dry_run else 0
 
     main_sha = fetch_branch(repo, MAIN_BRANCH, env)
     if not main_sha:
-        log("State repo main branch is not reachable yet; skipping sync.")
-        return 0
+        print("::warning::State repo main branch could not be fetched.", flush=True)
+        return 1 if args.dry_run else 0
     state_sha = fetch_branch(repo, STATE_BRANCH, env)
     identity = write_identity(state_dir)
     recipients = read_recipients(repo, main_sha, env)
+    if args.dry_run:
+        log(f"Dry run: cloned state repo, main={main_sha[:12]}, recipients={len(recipients)}")
+        state_sha = fetch_branch(repo, STATE_BRANCH, env)
+        if state_sha:
+            log(f"Dry run: state branch present at {state_sha[:12]}")
+        else:
+            log("Dry run: state branch does not exist yet; first publish will create it.")
+        identity = write_identity(state_dir)
+        probe = subprocess.run(["age-keygen", "-y", str(identity)], capture_output=True, text=True)
+        if probe.returncode != 0:
+            print("::warning::STATE_AGE_KEY could not be parsed as an age identity.", flush=True)
+            return 1
+        log("Dry run: age identity parsed; no snapshot was pushed.")
+        return 0
     local_state_path = state_dir / "sync-state.json"
     local_state = load_state(local_state_path)
 
@@ -519,6 +568,7 @@ def main() -> None:
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--repo", default="https://github.com/newtotally12/hermes-state.git")
     parser.add_argument("--ssh-key", type=Path, default=None)
+    parser.add_argument("--dry-run", action="store_true", help="Clone and fetch only; do not merge or push.")
     args = parser.parse_args()
     lock_path = args.state_dir / "sync.lock"
     try:

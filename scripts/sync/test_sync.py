@@ -76,6 +76,18 @@ class ImportSkipTests(unittest.TestCase):
             self.assertFalse((home / "skills").exists())
 
 
+class GitAuthEnvTests(unittest.TestCase):
+    def test_askpass_is_an_executable_script_not_the_current_directory(self) -> None:
+        env = hermes_sync.git_env("test-token-value", None)
+        askpass = Path(env["GIT_ASKPASS"])
+        self.assertTrue(askpass.is_file())
+        self.assertTrue(os.access(askpass, os.X_OK))
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "")
+        printed = subprocess.run([str(askpass)], check=True, capture_output=True, text=True, env=env)
+        self.assertEqual(printed.stdout.strip(), "test-token-value")
+        self.assertNotIn("test-token-value", hermes_sync.redact("fatal: test-token-value", env))
+
+
 class PublishTests(unittest.TestCase):
     def test_publish_keeps_the_other_instance_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
