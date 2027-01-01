@@ -107,84 +107,12 @@ jobs:
           # The container hermes UID (10000) is applied immediately before docker run.
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/hermes-data"
 
-      - name: Resolve Hermes image digest
-        id: hermes-digest
-        continue-on-error: true
+      - name: Pull official Hermes Agent image
         run: |
           set -euo pipefail
-          # Cheap registry lookup: the digest keys the cache without pulling layers.
-          token=$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:nousresearch/hermes-agent:pull" \
-            | python3 -c "import sys, json; print(json.load(sys.stdin)['token'])")
-          digest=$(curl -fsSL -D - -o /dev/null \
-            -H "Authorization: Bearer ${token}" \
-            -H "Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json" \
-            "https://registry-1.docker.io/v2/nousresearch/hermes-agent/manifests/main" \
-            | awk -F': ' 'tolower($1)=="docker-content-digest" {gsub("\r","",$2); print $2; exit}')
-          if [ -z "$digest" ]; then
-            digest=$(docker manifest inspect nousresearch/hermes-agent:main \
-              | python3 -c "import sys, json; data=json.load(sys.stdin); print(data.get('digest') or (data[0].get('Descriptor') or {}).get('digest') or '')")
-          fi
-          case "$digest" in
-            sha256:*) ;;
-            *) echo "Could not resolve Hermes image digest; cache will be skipped."; exit 1 ;;
-          esac
-          echo "Hermes image digest ${digest}"
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          echo "cache_key=hermes-agent-image-${digest/:/-}" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Hermes image cache
-        id: hermes-image-cache
-        if: steps.hermes-digest.outputs.cache_key != ''
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/hermes-image.tar.zst
-          key: ${{ steps.hermes-digest.outputs.cache_key }}
-
-      - name: Load or pull official Hermes Agent image
-        env:
-          HERMES_IMAGE_CACHE_HIT: ${{ steps.hermes-image-cache.outputs.cache-hit }}
-        run: |
-          set -euo pipefail
-          IMAGE="nousresearch/hermes-agent:main"
-          ARCHIVE="$RUNNER_TEMP/hermes-image.tar.zst"
-          loaded=0
-
-          have_image() {
-            docker image inspect "$IMAGE" >/dev/null 2>&1
-          }
-
-          if [ "${HERMES_IMAGE_CACHE_HIT:-}" = "true" ] && [ -s "$ARCHIVE" ]; then
-            if ! command -v zstd >/dev/null 2>&1; then
-              sudo apt-get update -qq && sudo apt-get install -y -qq zstd || true
-            fi
-            if command -v zstd >/dev/null 2>&1; then
-              start=$(date +%s)
-              if zstd -d -q -c "$ARCHIVE" | docker load; then
-                echo "Hermes image load: $(( $(date +%s) - start ))s"
-                if have_image; then
-                  loaded=1
-                else
-                  echo "Cached archive loaded but ${IMAGE} is missing; falling back to pull."
-                fi
-              else
-                echo "Cached Hermes image failed to load; falling back to pull."
-              fi
-            else
-              echo "zstd is unavailable; falling back to docker pull."
-            fi
-          fi
-
-          if [ "$loaded" -ne 1 ]; then
-            start=$(date +%s)
-            docker pull "$IMAGE"
-            echo "Hermes image pull: $(( $(date +%s) - start ))s"
-          fi
-
-          if ! have_image; then
-            echo "::error::Hermes image ${IMAGE} is not available after cache load and pull."
-            exit 1
-          fi
+          start=$(date +%s)
+          docker pull nousresearch/hermes-agent:main
+          echo "Hermes image pull: $(( $(date +%s) - start ))s"
 
       - name: Configure Hermes Webapp, Auth & Model Providers
         env:
@@ -256,8 +184,6 @@ jobs:
           MAX_RUNTIME_MINUTES: "330"
           HERMES_LOCAL_HOST: "127.0.0.1"
           HERMES_LOCAL_PORT: "9120"
-          HERMES_IMAGE_CACHE_HIT: ${{ steps.hermes-image-cache.outputs.cache-hit }}
-          HERMES_IMAGE_CACHE_KEY: ${{ steps.hermes-digest.outputs.cache_key }}
         run: |
           set -euo pipefail
           # Start outbound tunnel agent immediately so Gateway sees BOOTSTRAPPING state.
@@ -313,26 +239,6 @@ jobs:
             exit 1
           fi
 
-          # Cache the image only after Hermes is up, so a miss does not delay READY.
-          # Archive failures are ignored; the later cache upload is continue-on-error.
-          if [ -n "${HERMES_IMAGE_CACHE_KEY:-}" ] && [ "${HERMES_IMAGE_CACHE_HIT:-}" != "true" ]; then
-            ARCHIVE="$RUNNER_TEMP/hermes-image.tar.zst"
-            if ! command -v zstd >/dev/null 2>&1; then
-              sudo apt-get update -qq && sudo apt-get install -y -qq zstd || true
-            fi
-            if command -v zstd >/dev/null 2>&1; then
-              start=$(date +%s)
-              if docker save nousresearch/hermes-agent:main | zstd -T0 -q -o "$ARCHIVE"; then
-                echo "Hermes image cache archive: $(( $(date +%s) - start ))s"
-              else
-                echo "Hermes image cache archive failed; continuing without a cache upload."
-                rm -f "$ARCHIVE"
-              fi
-            else
-              echo "zstd is unavailable; skipping Hermes image cache archive."
-            fi
-          fi
-
           # Wait for tunnel-agent to exit (idle timeout, max runtime, or admin shutdown)
           set +e
           wait "$AGENT_PID"
@@ -343,14 +249,6 @@ jobs:
           # Gracefully stop Hermes container so SQLite WAL checkpoints cleanly before backup
           docker stop -t 20 hermes-live || true
           docker rm -f hermes-live || true
-
-      - name: Save Hermes image cache
-        if: always() && steps.hermes-digest.outputs.cache_key != '' && steps.hermes-image-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/hermes-image.tar.zst
-          key: ${{ steps.hermes-digest.outputs.cache_key }}
 
       - name: Save encrypted Hermes state backup
         if: always()
