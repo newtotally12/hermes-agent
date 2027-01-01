@@ -35,6 +35,8 @@ jobs:
         with:
           sparse-checkout: |
             scripts/runner
+            cli-config.yaml.example
+          sparse-checkout-cone-mode: false
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -50,6 +52,8 @@ jobs:
           GATEWAY_URL: ${{ secrets.GATEWAY_URL }}
           RUNNER_SHARED_SECRET: ${{ secrets.RUNNER_SHARED_SECRET }}
           HERMES_BACKUP_KEY: ${{ secrets.HERMES_BACKUP_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
           set -euo pipefail
           for v in GATEWAY_URL RUNNER_SHARED_SECRET HERMES_BACKUP_KEY; do
@@ -59,6 +63,12 @@ jobs:
             fi
           done
           echo "All required runner secrets are present."
+          if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+            echo "::warning::OPENROUTER_API_KEY is not set; the default OpenRouter model will be unavailable."
+          fi
+          if [ -z "${NVIDIA_API_KEY:-}" ]; then
+            echo "::warning::NVIDIA_API_KEY is not set; the NVIDIA NIM provider will be unavailable."
+          fi
 
       - name: Restore latest encrypted Hermes state
         env:
@@ -67,6 +77,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          command -v gh >/dev/null || { echo "::error::gh CLI is required to restore state artifacts."; exit 1; }
           mkdir -p "$RUNNER_TEMP/hermes-data" "$RUNNER_TEMP/backup-in"
           # Fetch newest non-expired hermes-state-backup artifact (if any)
           ARTIFACT_ID=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=10" \
@@ -75,16 +86,24 @@ jobs:
             echo "Found encrypted state artifact id=$ARTIFACT_ID; downloading..."
             gh api "repos/${REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > "$RUNNER_TEMP/backup-in/artifact.zip"
             unzip -qo "$RUNNER_TEMP/backup-in/artifact.zip" -d "$RUNNER_TEMP/backup-in"
+            if [ ! -f "$RUNNER_TEMP/backup-in/hermes-state.enc" ]; then
+              echo "::error::Backup artifact downloaded but hermes-state.enc is missing."
+              exit 1
+            fi
             python3 scripts/runner/state_backup.py restore \
               --in "$RUNNER_TEMP/backup-in/hermes-state.enc" \
               --home "$RUNNER_TEMP/hermes-data"
           else
             echo "No previous backup artifact found — initializing fresh Hermes home."
           fi
-          # Ensure UID 10000 (container hermes user) owns the mounted /opt/data directory
-          sudo chown -R 10000:10000 "$RUNNER_TEMP/hermes-data"
+          # Keep the tree writable by the runner user until host-side config edits finish.
+          # The container hermes UID (10000) is applied immediately before docker run.
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/hermes-data"
 
-      - name: Configure Hermes Webapp & Auth
+      - name: Pull official Hermes Agent image
+        run: docker pull nousresearch/hermes-agent:main
+
+      - name: Configure Hermes Webapp, Auth & Model Providers
         env:
           GATEWAY_URL: ${{ secrets.GATEWAY_URL }}
           HERMES_DASHBOARD_SESSION_TOKEN: ${{ secrets.HERMES_DASHBOARD_SESSION_TOKEN }}
@@ -92,36 +111,32 @@ jobs:
           HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${{ secrets.HERMES_DASHBOARD_BASIC_AUTH_USERNAME }}
           HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH: ${{ secrets.HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH }}
           HERMES_PROVIDER_ENV: ${{ secrets.HERMES_PROVIDER_ENV }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
         run: |
           set -euo pipefail
           DATA_DIR="$RUNNER_TEMP/hermes-data"
-          # Ensure webapp.enabled=true and webapp.public_url matches the fixed Gateway HTTPS URL
-          python3 - "$DATA_DIR/config.yaml" "$GATEWAY_URL" <<'PY'
-          import sys, pathlib, re
-          cfg_path = pathlib.Path(sys.argv[1])
-          public_url = sys.argv[2].rstrip("/")
-          text = cfg_path.read_text("utf-8") if cfg_path.exists() else ""
-          webapp_block = (
-              f"webapp:\n"
-              f"  enabled: true\n"
-              f"  host: 127.0.0.1\n"
-              f"  port: 9120\n"
-              f"  public_url: \"{public_url}\"\n"
-          )
-          if re.search(r"(?m)^webapp:\s*$", text):
-              text = re.sub(r"(?ms)^webapp:\s*\n(?:[ \t]+[^\n]*\n)*", webapp_block, text, count=1)
-          else:
-              if text and not text.endswith("\n"):
-                  text += "\n"
-              text += "\n" + webapp_block
-          cfg_path.write_text(text, "utf-8")
-          PY
+          mkdir -p "$DATA_DIR"
 
-          # Optional: seed .env secrets if provided (only when .env does not already exist)
-          if [ -n "${HERMES_PROVIDER_ENV:-}" ] && [ ! -f "$DATA_DIR/.env" ]; then
-            printf '%s\n' "$HERMES_PROVIDER_ENV" > "$DATA_DIR/.env"
-            chmod 600 "$DATA_DIR/.env"
+          # First boot must seed the image/example config. Writing a partial
+          # config.yaml here would skip the container's first-boot seed.
+          SEED_CONFIG=""
+          if [ ! -f "$DATA_DIR/config.yaml" ]; then
+            SEED_CONFIG="$RUNNER_TEMP/cli-config.yaml.example"
+            if ! docker run --rm --entrypoint cat nousresearch/hermes-agent:main \
+                /opt/hermes/cli-config.yaml.example > "$SEED_CONFIG"; then
+              echo "Could not extract config template from the image; using the repository example."
+              cp cli-config.yaml.example "$SEED_CONFIG"
+            fi
           fi
+
+          python3 scripts/runner/configure_home.py \
+            --home "$DATA_DIR" \
+            --public-url "$GATEWAY_URL" \
+            ${SEED_CONFIG:+--seed-config "$SEED_CONFIG"}
 
           # Verify at least one auth provider is configured (fail closed)
           if [ -z "${HERMES_DASHBOARD_SESSION_TOKEN:-}" ] \
@@ -133,9 +148,6 @@ jobs:
           fi
           sudo chown -R 10000:10000 "$DATA_DIR"
 
-      - name: Pull official Hermes Agent image
-        run: docker pull nousresearch/hermes-agent:main
-
       - name: Start Hermes container and outbound secure tunnel
         env:
           GATEWAY_URL: ${{ secrets.GATEWAY_URL }}
@@ -146,6 +158,7 @@ jobs:
           HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH: ${{ secrets.HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
           IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes || '30' }}
@@ -167,14 +180,16 @@ jobs:
             HERMES_DASHBOARD_OAUTH_CLIENT_ID \
             HERMES_DASHBOARD_BASIC_AUTH_USERNAME \
             HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH \
-            OPENAI_API_KEY OPENROUTER_API_KEY ANTHROPIC_API_KEY NOUS_API_KEY
+            OPENAI_API_KEY OPENROUTER_API_KEY NVIDIA_API_KEY ANTHROPIC_API_KEY NOUS_API_KEY
           do
             if [ -n "${!k:-}" ]; then
               printf '%s=%s\n' "$k" "${!k}" >> "$ENV_FILE"
             fi
           done
 
-          # Bind ONLY on loopback 127.0.0.1:9120 — never exposed publicly on runner!
+          # --network host: the tunnel agent runs on the runner and reaches
+          # Hermes at 127.0.0.1:9120. With host networking, a loopback bind
+          # inside the container is the runner loopback (not published).
           docker run -d --name hermes-live \
             --network host \
             --env-file "$ENV_FILE" \

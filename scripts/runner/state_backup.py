@@ -132,8 +132,8 @@ def _safe_extract(tf: tarfile.TarFile, dest: Path) -> None:
 
 def cmd_restore(in_enc: Path, hermes_home: Path) -> None:
     if not in_enc.exists():
-        print(f"[restore] No backup file at {in_enc}; starting fresh.")
-        return
+        print(f"[restore] Backup file missing at {in_enc}.", file=sys.stderr)
+        sys.exit(1)
 
     hermes_home.mkdir(parents=True, exist_ok=True)
 
