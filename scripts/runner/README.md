@@ -5,7 +5,7 @@ This directory contains the Runner-side components for `.github/workflows/hermes
 - `tunnel-agent.mjs` — Connects outbound over `wss://<GATEWAY_URL>/_tunnel` using replay-proof HMAC-SHA256 authentication, monitors local `http://127.0.0.1:9120/api/status`, and transparently proxies HTTP, streaming responses, and bidirectional WebSockets (text + binary frames + subprotocols) to Hermes.
 - `state_backup.py` — Consistent SQLite-online-backup snapshotter that excludes regenerable files (`logs/`, `cache/`, `tmp/`, `.venv/`, `node_modules/`, etc.) and packs essential Hermes state (`config.yaml`, `.env`, `state.db`, `memories/`, `skills/`, `cron/`, `webapp/`, `auth.json`).
 - `crypto_aes_gcm.mjs` — Zero-dependency AES-256-GCM + scrypt authenticated encryption/decryption for backup archives.
-- `configure_home.py` — Idempotent first-boot/restore setup for Webapp bind settings, OpenRouter/NVIDIA model defaults, and provider keys in `.env`.
+- `configure_home.py` — Idempotent first-boot/restore setup for Webapp bind settings, OpenRouter/NVIDIA model defaults, provider keys in `.env`, and live `/models` lists written to `providers.openrouter.models` and `providers.nvidia.models` so the picker is not limited to Hermes's curated shortlist.
 
 ## Required GitHub Repository Secrets (`Settings → Secrets and variables → Actions`)
 

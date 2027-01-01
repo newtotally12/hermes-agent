@@ -2,21 +2,39 @@
 """Idempotent Hermes home setup for the GitHub Actions runner.
 
 Writes runner-required Webapp bind settings, seeds an unconfigured model
-default, and upserts provider keys into ``.env`` without printing secrets
-or rewriting unrelated user config.
+default, upserts provider keys into ``.env``, and seeds the OpenRouter and
+NVIDIA picker lists from each provider's live ``/models`` catalog. Secrets
+are never printed, and a model list the user already changed is left alone.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import stat
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 OPENROUTER_DEFAULT_MODEL = "z-ai/glm-5.3"
 NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+NVIDIA_MODELS_URL = "https://integrate.api.nvidia.com/v1/models"
+LIVE_MODELS_MARKER = ".runner-live-models.json"
+
+# Image/video generation rows are not chat models. Everything else from the
+# live /models listing is kept, including models that do not advertise tools.
+_GENERATION_ID_RE = re.compile(
+    r"(?i)(?:^|[/_.-])(?:"
+    r"image(?:[/_.-]gen(?:eration)?)?|"
+    r"video(?:[/_.-]gen(?:eration)?)?|"
+    r"text[/_.-]to[/_.-](?:image|video)|"
+    r"stable-diffusion|sdxl|flux"
+    r")(?=$|[/_.-])"
+)
 
 PROVIDER_ENV_KEYS = (
     "OPENROUTER_API_KEY",
@@ -232,6 +250,234 @@ def ensure_nvidia_fallback(text: str, *, nvidia: bool, primary_is_nvidia: bool) 
     return "".join(lines)
 
 
+def _yaml_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _generation_only(item: dict) -> bool:
+    model_id = str(item.get("id") or "").strip()
+    if _GENERATION_ID_RE.search(model_id):
+        return True
+    architecture = item.get("architecture")
+    if not isinstance(architecture, dict):
+        return False
+    outputs = architecture.get("output_modalities")
+    if not isinstance(outputs, list) or not outputs:
+        return False
+    kinds = {str(value or "").strip().lower() for value in outputs if str(value or "").strip()}
+    return bool(kinds & {"image", "video"}) and not bool(kinds & {"text", "chat"})
+
+
+def fetch_live_model_ids(url: str, api_key: str = "", timeout: float = 20.0) -> list[str]:
+    """Return chat model ids from an OpenAI-style ``/models`` listing."""
+    headers = {"Accept": "application/json", "User-Agent": "hermes-runner-configure"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    items = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        raise ValueError(f"model listing at {url} has no data array")
+    ids: list[str] = []
+    seen: set[str] = set()
+    skipped_tools = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if not model_id or model_id.lower() in seen or _generation_only(item):
+            continue
+        params = item.get("supported_parameters")
+        if isinstance(params, list) and "tools" not in params:
+            skipped_tools += 1
+        seen.add(model_id.lower())
+        ids.append(model_id)
+    if skipped_tools:
+        print(
+            f"[configure] {url} includes {skipped_tools} models that do not advertise tools; "
+            "keeping them so the picker can show the full live catalog."
+        )
+    return ids
+
+
+def _with_default(model_ids: list[str], default: str) -> list[str]:
+    if default and default not in model_ids:
+        return [default, *model_ids]
+    if default and model_ids and model_ids[0] != default:
+        return [default, *[model_id for model_id in model_ids if model_id != default]]
+    return list(model_ids)
+
+
+def _read_marker(path: Path) -> dict[str, list[str]]:
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for key, value in payload.items():
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            out[str(key)] = list(value)
+    return out
+
+
+def _indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _nested_block(lines: list[str], start: int, end: int, key: str, indent: int) -> tuple[int, int] | None:
+    key_re = re.compile(rf"^ {{{indent}}}{re.escape(key)}:\s*(.*)$")
+    found = None
+    for i in range(start, end):
+        if lines[i].lstrip().startswith("#") or not lines[i].strip():
+            continue
+        if _indent_of(lines[i]) < indent:
+            break
+        if key_re.match(lines[i].rstrip("\n")):
+            found = i
+            break
+    if found is None:
+        return None
+    block_end = end
+    for j in range(found + 1, end):
+        if not lines[j].strip() or lines[j].lstrip().startswith("#"):
+            continue
+        if _indent_of(lines[j]) <= indent:
+            block_end = j
+            break
+    return found, block_end
+
+
+def _models_list_in_block(lines: list[str], start: int, end: int) -> list[str] | None:
+    """Return the ``models:`` string list, or None when it is absent or not a list."""
+    span = _nested_block(lines, start + 1, end, "models", 4)
+    if span is None:
+        return None
+    model_start, model_end = span
+    header_rest = lines[model_start].split(":", 1)[1].strip()
+    if header_rest and header_rest not in ("[]",):
+        return None
+    ids: list[str] = []
+    for line in lines[model_start + 1 : model_end]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not stripped.startswith("- "):
+            return None
+        ids.append(_unquote(stripped[2:].split("#", 1)[0]))
+    return ids
+
+
+def _render_models_block(model_ids: list[str]) -> list[str]:
+    lines = ["    models:\n"]
+    for model_id in model_ids:
+        lines.append(f"      - {_yaml_quote(model_id)}\n")
+    return lines
+
+
+def ensure_provider_models(text: str, provider: str, model_ids: list[str], previous: list[str] | None) -> tuple[str, bool]:
+    """Write ``providers.<provider>.models`` when the list is absent or still the runner snapshot.
+
+    A list the user (or the app) changed is left alone. The block sets no ``api`` /
+    ``base_url``, so the built-in provider keeps its own endpoint and key.
+    """
+    if not model_ids:
+        return text, False
+    lines = _ensure_trailing_newline(text).splitlines(keepends=True)
+    spans = _top_level_spans(lines)
+    if "providers" not in spans:
+        if lines and lines[-1].strip():
+            lines.append("\n")
+        lines.append("providers:\n")
+        lines.append(f"  {provider}:\n")
+        lines.extend(_render_models_block(model_ids))
+        return "".join(lines), True
+
+    start, end = spans["providers"]
+    if lines[start].strip() not in ("providers:", "providers: {}"):
+        return text, False
+    if lines[start].strip() == "providers: {}":
+        lines[start] = "providers:\n"
+        end = start + 1
+
+    provider_span = _nested_block(lines, start + 1, end, provider, 2)
+    if provider_span is None:
+        insert_at = end
+        lines[insert_at:insert_at] = [f"  {provider}:\n", *_render_models_block(model_ids)]
+        return "".join(lines), True
+
+    provider_start, provider_end = provider_span
+    current = _models_list_in_block(lines, provider_start, provider_end)
+    models_span = _nested_block(lines, provider_start + 1, provider_end, "models", 4)
+    if models_span is not None and current is None:
+        # A mapping or scalar models value is user/app metadata. Do not replace it.
+        return text, False
+    if current:
+        managed = previous is not None and set(current) == set(previous)
+        if not managed:
+            return text, False
+        if current == model_ids:
+            return text, False
+        model_start, model_end = models_span
+        lines[model_start:model_end] = _render_models_block(model_ids)
+        return "".join(lines), True
+
+    lines[provider_start + 1 : provider_start + 1] = _render_models_block(model_ids)
+    return "".join(lines), True
+
+
+def _configured_models(text: str, provider: str) -> list[str] | None:
+    lines = _ensure_trailing_newline(text).splitlines(keepends=True)
+    spans = _top_level_spans(lines)
+    if "providers" not in spans:
+        return None
+    start, end = spans["providers"]
+    provider_span = _nested_block(lines, start + 1, end, provider, 2)
+    if provider_span is None:
+        return None
+    return _models_list_in_block(lines, provider_span[0], provider_span[1])
+
+
+def seed_live_model_lists(home: Path, text: str, *, openrouter: bool, nvidia: bool, fetch=fetch_live_model_ids) -> str:
+    """Extend the built-in picker lists with the live catalogs.
+
+    Hermes has no config flag that disables OpenRouter curation. The official
+    image does prepend ``providers.<built-in>.models`` onto the discovered list,
+    so the runner writes the live ids there. Fetch failures leave the existing
+    picker behavior unchanged.
+    """
+    marker_path = home / LIVE_MODELS_MARKER
+    marker = _read_marker(marker_path)
+    targets = []
+    if openrouter:
+        targets.append(("openrouter", OPENROUTER_MODELS_URL, "OPENROUTER_API_KEY", OPENROUTER_DEFAULT_MODEL))
+    if nvidia:
+        targets.append(("nvidia", NVIDIA_MODELS_URL, "NVIDIA_API_KEY", NVIDIA_DEFAULT_MODEL))
+
+    updated = dict(marker)
+    for provider, url, env_name, default in targets:
+        api_key = (os.environ.get(env_name) or "").strip()
+        try:
+            live_ids = fetch(url, api_key)
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError, OSError) as exc:
+            print(f"[configure] Live {provider} model listing unavailable ({type(exc).__name__}); leaving the picker catalog unchanged.")
+            continue
+        model_ids = _with_default(live_ids, default)
+        text, wrote = ensure_provider_models(text, provider, model_ids, marker.get(provider))
+        if wrote or _configured_models(text, provider) == model_ids:
+            updated[provider] = model_ids
+        print(f"[configure] {provider} live catalog: {len(live_ids)} models; picker seed {'updated' if wrote else 'unchanged'} ({len(model_ids)} ids).")
+
+    if updated != marker:
+        marker_path.write_text(json.dumps(updated, indent=2) + "\n", "utf-8")
+    return text
+
+
 def _current_primary_is_nvidia(text: str) -> bool:
     lines = _ensure_trailing_newline(text).splitlines(keepends=True)
     spans = _top_level_spans(lines)
@@ -314,6 +560,7 @@ def configure_home(home: Path, public_url: str, seed_config: Path | None = None)
         nvidia=nvidia_key,
         primary_is_nvidia=_current_primary_is_nvidia(text),
     )
+    text = seed_live_model_lists(home, text, openrouter=openrouter_key, nvidia=nvidia_key)
     _write(cfg_path, text)
 
 
