@@ -307,12 +307,15 @@ jobs:
               sleep 900
               [ -f "$SYNC_STOP" ] && break
               if [ -n "${STATE_REPO_TOKEN:-}" ] && [ -n "${STATE_AGE_KEY:-}" ]; then
-                sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/hermes-data" || true
-                python3 "$GITHUB_WORKSPACE/scripts/sync/hermes_sync.py" \
+                # Hermes keeps state.db at mode 0600 and owned by UID 10000. Chowning the
+                # live home to the runner user makes the container unable to open it, and
+                # a new chat then fails with storage_unavailable.
+                sudo chown -R 10000:10000 "$RUNNER_TEMP/hermes-sync" || true
+                sudo --preserve-env=STATE_REPO_TOKEN,STATE_AGE_KEY -u '#10000' \
+                  python3 "$GITHUB_WORKSPACE/scripts/sync/hermes_sync.py" \
                   --home "$RUNNER_TEMP/hermes-data" \
                   --instance github \
                   --state-dir "$RUNNER_TEMP/hermes-sync" || echo "Periodic state sync failed."
-                sudo chown -R 10000:10000 "$RUNNER_TEMP/hermes-data" || true
               fi
             done
           ) &

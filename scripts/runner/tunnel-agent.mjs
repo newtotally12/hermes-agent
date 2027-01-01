@@ -6,9 +6,26 @@
 
 import http from "node:http";
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
 import { WebSocket } from "ws";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const LOG_KEEP = /storage_unavailable|receipt refused|database is locked|unable to open|WARNING|ERROR|error/i;
+const SECRETISH = /(token|secret|password|api[_-]?key|authorization|bearer)\s*[:=]\s*\S+/gi;
+
+export function redactGatewayLogTail(text, limit = 40) {
+  const lines = [];
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    if (!LOG_KEEP.test(raw)) continue;
+    const line = raw
+      .replace(/\bBearer\s+\S+/gi, "Bearer ***")
+      .replace(SECRETISH, "$1=***")
+      .slice(0, 300);
+    lines.push(line);
+  }
+  return lines.slice(-limit);
+}
 const HOP_BY_HOP_WS = new Set([
   "connection",
   "upgrade",
@@ -250,7 +267,18 @@ export function createTunnelAgent(config = {}) {
   let hermesBusy = false;
   let busyConfirmed = false;
   let resumeAfterShutdown = false;
+  let logTail = [];
   const cronDueSoonMs = 5 * 60_000;
+
+  function refreshLogTail() {
+    execFile("docker", ["logs", "--tail", "120", "hermes-live"], { timeout: 3000, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
+      if (err && !stdout && !stderr) return;
+      const next = redactGatewayLogTail(`${stdout || ""}\n${stderr || ""}`);
+      const changed = next.join("\n") !== logTail.join("\n");
+      logTail = next;
+      if (changed) sendStatus();
+    });
+  }
 
   function sendStatus(overrideState = null) {
     const activeStreams = httpReqs.size + wsUpstreams.size;
@@ -266,6 +294,7 @@ export function createTunnelAgent(config = {}) {
         busy: hermesBusy,
         busyConfirmed,
         resumeAfterShutdown,
+        logTail,
       })
     );
   }
@@ -655,6 +684,7 @@ export function createTunnelAgent(config = {}) {
 
   const healthTimer = setInterval(async () => {
     if (stopped) return;
+    refreshLogTail();
     const ready = await probeHermes();
     if (ready !== hermesReady) {
       hermesReady = ready;
