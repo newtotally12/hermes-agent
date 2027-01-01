@@ -1,0 +1,101 @@
+name: Hermes Legacy Import
+
+on:
+  workflow_dispatch:
+    inputs:
+      backup_url:
+        description: "Short-lived HTTPS URL of an encrypted hermes-state.enc produced by import_legacy.py"
+        required: true
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: hermes-legacy-import
+  cancel-in-progress: false
+
+jobs:
+  import:
+    name: Verify and publish imported Hermes backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout runner scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/runner
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Refuse to import while a Hermes runner is active
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ACTIVE=$(gh run list --repo "$REPO" --workflow hermes-runner.yml --limit 20 \
+            --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending" or .status == "requested")] | length')
+          if [ "${ACTIVE:-0}" != "0" ]; then
+            echo "::error::A Hermes runner is active. Import while the runner is stopped so the imported backup stays newest."
+            exit 1
+          fi
+
+      - name: Download encrypted backup
+        env:
+          BACKUP_URL: ${{ inputs.backup_url }}
+        run: |
+          set -euo pipefail
+          case "$BACKUP_URL" in
+            https://*) ;;
+            *) echo "::error::backup_url must be an https URL."; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/backup-import"
+          # Do not echo the URL; short-lived links can carry credentials.
+          curl -fsSL "$BACKUP_URL" -o "$RUNNER_TEMP/backup-import/hermes-state.enc"
+          if [ ! -s "$RUNNER_TEMP/backup-import/hermes-state.enc" ]; then
+            echo "::error::Downloaded backup is empty."
+            exit 1
+          fi
+          echo "Downloaded encrypted backup: $(wc -c < "$RUNNER_TEMP/backup-import/hermes-state.enc") bytes"
+
+      - name: Verify backup decrypts
+        env:
+          HERMES_BACKUP_KEY: ${{ secrets.HERMES_BACKUP_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HERMES_BACKUP_KEY:-}" ]; then
+            echo "::error::Missing required GitHub secret: HERMES_BACKUP_KEY"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/backup-verify"
+          python3 scripts/runner/state_backup.py restore \
+            --in "$RUNNER_TEMP/backup-import/hermes-state.enc" \
+            --home "$RUNNER_TEMP/backup-verify"
+          echo "Backup decrypted successfully."
+
+      - name: Upload imported backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-state-backup
+          path: ${{ runner.temp }}/backup-import/hermes-state.enc
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Prune older backup artifacts (keep newest 3)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OLD_IDS=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[3:] | .[].id')
+          for id in $OLD_IDS; do
+            echo "Deleting old backup artifact id=$id"
+            gh api -X DELETE "repos/${REPO}/actions/artifacts/${id}" || true
+          done
