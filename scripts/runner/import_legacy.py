@@ -97,7 +97,7 @@ def merge_legacy(legacy_root: Path, home: Path, *, include_credentials: bool = T
         merge_memories(legacy_home / "memories", stage, summary)
         merge_cron(legacy_home / "cron", stage, summary)
         merge_sessions_dir(legacy_home / "sessions", stage, summary)
-        merge_state_db(legacy_home / "state.db", stage, summary)
+        merge_state_db(legacy_home / "state.db", home, summary)
         merge_course(legacy_root / "course", stage, summary)
         if (legacy_home / "course").is_dir() and not (legacy_root / "course").is_dir():
             merge_course(legacy_home / "course", stage, summary)

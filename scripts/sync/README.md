@@ -39,6 +39,26 @@ The Freestyle VM bills for every second it is running and pauses after 10 minute
 
 The runner syncs after artifact restore and configuration, before the container starts. It syncs again every 15 minutes and once more at shutdown, before the artifact backup. Artifact backups stay in place as a secondary copy.
 
+## Local session receipt repair
+
+A local chat is openable only when `state.db` has both the `local-*` session row and its `state_meta` receipt `gateway.local_policy.v1:<session id>`. The repair command is a dry run unless `--apply` is passed. Stop the gateway first if you want the delete to run while nothing else is writing the database.
+
+VPS:
+
+```bash
+python3 ~/.hermes-sync/app/scripts/sync/hermes_sync.py repair-local-receipts --home ~/.hermes
+python3 ~/.hermes-sync/app/scripts/sync/hermes_sync.py repair-local-receipts --home ~/.hermes --apply
+```
+
+Runner, with the restored home at `$RUNNER_TEMP/hermes-data`:
+
+```bash
+python3 "$GITHUB_WORKSPACE/scripts/sync/hermes_sync.py" repair-local-receipts --home "$RUNNER_TEMP/hermes-data"
+python3 "$GITHUB_WORKSPACE/scripts/sync/hermes_sync.py" repair-local-receipts --home "$RUNNER_TEMP/hermes-data" --apply
+```
+
+`--apply` runs `hermes sessions delete <id> --yes` when the `hermes` command is available. Otherwise it deletes that orphan session and its messages directly.
+
 ## Legacy imports
 
 `hermes-state` `main` already contains `imports/legacy-2027-01-01.tar.gz.age`, encrypted to the runner recipient. The next runner start merges that import once and records the id in `snapshots/github.json` as `processed_imports`. The VPS skips an import it cannot decrypt, and also skips an import another instance has already recorded. The runner import may add missing `.env` keys. The VPS import does not write credentials or config. The import blob is fetched with a partial clone, only when that import still needs processing.

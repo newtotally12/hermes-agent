@@ -869,7 +869,97 @@ def sync_once(args: argparse.Namespace) -> int:
     return 0
 
 
+def find_local_receipt_mismatches(db: Path) -> list[dict[str, str]]:
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
+    try:
+        sessions = [
+            row[0]
+            for row in conn.execute("SELECT id FROM sessions WHERE id LIKE 'local-%' ORDER BY id")
+        ]
+        receipts = {
+            row[0][len("gateway.local_policy.v1:") :]: row[1]
+            for row in conn.execute(
+                "SELECT key, value FROM state_meta WHERE key LIKE 'gateway.local_policy.v1:%'"
+            )
+        }
+    finally:
+        conn.close()
+    found = []
+    for session_id in sessions:
+        raw = receipts.get(session_id)
+        if raw is None:
+            found.append({"session_id": session_id, "problem": "missing_receipt"})
+        elif not hermes_merge_receipt_valid(session_id, raw):
+            found.append({"session_id": session_id, "problem": "invalid_receipt"})
+    session_ids = set(sessions)
+    for session_id in sorted(receipts):
+        if session_id not in session_ids:
+            found.append({"session_id": session_id, "problem": "receipt_without_session"})
+    return found
+
+
+def hermes_merge_receipt_valid(session_id: str, raw: str) -> bool:
+    from hermes_merge import _receipt_valid
+
+    return _receipt_valid(session_id, raw)
+
+
+def repair_local_receipts(home: Path, apply: bool) -> int:
+    db = home / "state.db"
+    if not db.is_file():
+        log(f"No state.db under {home}")
+        return 1
+    mismatches = find_local_receipt_mismatches(db)
+    if not mismatches:
+        log("No local session receipt mismatches.")
+        return 0
+    for item in mismatches:
+        log(f"{item['problem']}: {item['session_id']}")
+    if not apply:
+        log("Dry run: no rows changed. Re-run with --apply to delete orphan local sessions.")
+        return 0
+    hermes = shutil.which("hermes")
+    for item in mismatches:
+        session_id = item["session_id"]
+        if item["problem"] == "receipt_without_session":
+            conn = sqlite3.connect(str(db), timeout=30)
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("DELETE FROM state_meta WHERE key=?", ("gateway.local_policy.v1:" + session_id,))
+                conn.commit()
+            finally:
+                conn.close()
+            log(f"Removed receipt with no session: {session_id}")
+            continue
+        if hermes:
+            deleted = subprocess.run(
+                [hermes, "sessions", "delete", session_id, "--yes"],
+                check=False,
+            )
+            if deleted.returncode == 0:
+                log(f"Deleted orphan local session {session_id}")
+                continue
+            log(f"hermes sessions delete failed for {session_id}; leaving the row in place")
+            continue
+        conn = sqlite3.connect(str(db), timeout=30)
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
+            conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        log(f"Deleted orphan local session {session_id}")
+    return 0
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "repair-local-receipts":
+        parser = argparse.ArgumentParser(description="Find local sessions whose creation receipt is missing")
+        parser.add_argument("--home", required=True, type=Path)
+        parser.add_argument("--apply", action="store_true", help="Delete orphan rows. Default is a dry run.")
+        args = parser.parse_args(sys.argv[2:])
+        raise SystemExit(repair_local_receipts(args.home, args.apply))
     parser = argparse.ArgumentParser(description="Sync one Hermes instance with the shared state repo")
     parser.add_argument("--home", required=True, type=Path)
     parser.add_argument("--instance", required=True, choices=("github", "aria"))

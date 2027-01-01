@@ -631,6 +631,96 @@ def _merge_generic_table(conn: sqlite3.Connection, table: str, id_map: dict[int,
         print(f"[import] state.db {table}: kept {skipped} existing rows")
 
 
+_RECEIPT_PREFIXES = (
+    "gateway.local_policy.v1:",
+    "gateway.local_legacy.v1:",
+    "gateway.viewer_close.v1:",
+)
+
+
+def _receipt_valid(session_id: str, raw: str) -> bool:
+    try:
+        receipt = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(receipt, dict) or receipt.get("session_id") != session_id:
+        return False
+    if receipt.get("legacy_session_id"):
+        return receipt.get("legacy_session_id") == session_id
+    try:
+        identity = json.dumps(
+            [receipt["profile_id"], receipt["principal_id"], receipt["request_id"]],
+            separators=(",", ":"),
+        )
+    except KeyError:
+        return False
+    expected = "local-" + hashlib.sha256(identity.encode()).hexdigest()
+    return session_id == expected
+
+
+def _incoming_receipt(conn: sqlite3.Connection, session_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT value FROM legacy.state_meta WHERE key=?",
+        ("gateway.local_policy.v1:" + session_id,),
+    ).fetchone()
+    if row is None or not _receipt_valid(session_id, row[0]):
+        return None
+    return row[0]
+
+
+def _merge_sessions(conn: sqlite3.Connection, bucket: CategorySummary) -> None:
+    columns = [col for col in _columns(conn, "legacy", "sessions") if col in _columns(conn, "main", "sessions")]
+    if "id" not in columns:
+        return
+    existing = {row[0] for row in conn.execute("SELECT id FROM main.sessions")}
+    col_sql = ", ".join(_quote(col) for col in columns)
+    placeholders = ", ".join("?" for _ in columns)
+    added = 0
+    skipped = 0
+    for row in conn.execute(f"SELECT {col_sql} FROM legacy.sessions"):
+        record = dict(zip(columns, row))
+        session_id = str(record["id"])
+        if session_id in existing:
+            skipped += 1
+            continue
+        if session_id.startswith("local-") and _incoming_receipt(conn, session_id) is None:
+            print(f"[import] state.db sessions: skipped {session_id}; local receipt missing or invalid")
+            skipped += 1
+            continue
+        conn.execute(
+            f"INSERT OR IGNORE INTO main.sessions ({col_sql}) VALUES ({placeholders})",
+            list(row),
+        )
+        existing.add(session_id)
+        added += 1
+    bucket.added += added
+    bucket.skipped_identical += skipped
+
+
+def _merge_receipts(conn: sqlite3.Connection, bucket: CategorySummary) -> None:
+    if "state_meta" not in set(_table_names(conn, "main")) or "state_meta" not in set(_table_names(conn, "legacy")):
+        return
+    local_sessions = {row[0] for row in conn.execute("SELECT id FROM main.sessions")}
+    added = 0
+    for prefix in _RECEIPT_PREFIXES:
+        rows = conn.execute(
+            "SELECT key, value FROM legacy.state_meta WHERE key LIKE ?",
+            (prefix + "%",),
+        ).fetchall()
+        for key, value in rows:
+            session_id = key[len(prefix) :]
+            if session_id not in local_sessions:
+                continue
+            if prefix == "gateway.local_policy.v1:" and not _receipt_valid(session_id, value):
+                continue
+            present = conn.execute("SELECT 1 FROM main.state_meta WHERE key=?", (key,)).fetchone()
+            if present:
+                continue
+            conn.execute("INSERT INTO main.state_meta(key, value) VALUES(?, ?)", (key, value))
+            added += 1
+    bucket.added += added
+
+
 def merge_state_db(legacy_db: Path, home: Path, summary: ImportSummary) -> None:
     bucket = summary.bucket("state.db")
     if not legacy_db.is_file():
@@ -638,12 +728,18 @@ def merge_state_db(legacy_db: Path, home: Path, summary: ImportSummary) -> None:
     target = home / "state.db"
     if not target.exists():
         source = sqlite3.connect(f"file:{legacy_db}?mode=ro", uri=True)
+        tmp_target = target.with_name("state.db.importing")
         try:
-            dest = sqlite3.connect(str(target))
+            dest = sqlite3.connect(str(tmp_target))
             try:
                 source.backup(dest)
             finally:
                 dest.close()
+            tmp_target.replace(target)
+        except Exception:
+            if tmp_target.exists():
+                tmp_target.unlink()
+            raise
         finally:
             source.close()
         bucket.added += 1
@@ -661,41 +757,33 @@ def merge_state_db(legacy_db: Path, home: Path, summary: ImportSummary) -> None:
                 dest.close()
         finally:
             source.close()
-        live = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=30)
+        # Merge into the live database. A staged copy written back with the backup API
+        # would erase rows Hermes committed after the copy was taken.
+        conn = sqlite3.connect(str(target), timeout=30)
         try:
-            dest = sqlite3.connect(str(merged))
-            try:
-                live.backup(dest)
-            finally:
-                dest.close()
-        finally:
-            live.close()
-
-        conn = sqlite3.connect(str(merged))
-        try:
+            conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("ATTACH DATABASE ? AS legacy", (str(consistent),))
             target_tables = set(_table_names(conn, "main"))
             legacy_tables = [
                 name for name in _table_names(conn, "legacy")
                 if name in target_tables and not _is_virtual_or_shadow(conn, "main", name)
             ]
-            ordered = [name for name in ("system_prompts", "sessions") if name in legacy_tables]
-            ordered.extend(
-                name for name in legacy_tables
-                if name not in ordered and name not in {"messages", "tool_attempts"}
-            )
-            # Sessions and parent rows first. Messages get new ids afterwards.
-            for table in ordered:
-                if table == "messages":
+            if "system_prompts" in legacy_tables:
+                _merge_generic_table(conn, "system_prompts", {}, bucket)
+            if "sessions" in legacy_tables:
+                _merge_sessions(conn, bucket)
+            for table in legacy_tables:
+                if table in {"system_prompts", "sessions", "messages", "tool_attempts", "state_meta"}:
                     continue
                 _merge_generic_table(conn, table, {}, bucket)
             id_map = {}
             if "messages" in target_tables and "messages" in set(_table_names(conn, "legacy")):
                 id_map = _insert_new_messages(conn, bucket)
             if "tool_attempts" in legacy_tables:
-                # The generic pass ran before message ids were remapped. Re-run it now.
                 _merge_generic_table(conn, "tool_attempts", id_map, bucket)
+            _merge_receipts(conn, bucket)
             _rebuild_fts(conn)
             conn.commit()
             conn.execute("DETACH DATABASE legacy")
@@ -704,17 +792,6 @@ def merge_state_db(legacy_db: Path, home: Path, summary: ImportSummary) -> None:
             raise
         finally:
             conn.close()
-
-        # Replace the live database only after the merged copy is complete.
-        merged_conn = sqlite3.connect(str(merged))
-        try:
-            live_conn = sqlite3.connect(str(target), timeout=30)
-            try:
-                merged_conn.backup(live_conn)
-            finally:
-                live_conn.close()
-        finally:
-            merged_conn.close()
 
 
 def _load_yaml(text: str) -> dict:
@@ -908,7 +985,8 @@ def _commit_staged_home(stage: Path, home: Path, extra_files: tuple[str, ...] = 
             dest = home / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             if path.name == "state.db" and len(rel.parts) == 1:
-                copy_sqlite_file(path, dest)
+                # The live state.db is merged in place. Never replace it with a staged copy.
+                continue
             elif path.suffix == ".db":
                 try:
                     copy_sqlite_file(path, dest)
@@ -933,9 +1011,9 @@ def merge_shared_tree(source: Path, home: Path, summary: ImportSummary | None = 
         merge_memories(source / "memories", stage, summary)
         merge_cron(source / "cron", stage, summary)
         merge_sessions_dir(source / "sessions", stage, summary)
-        merge_state_db(source / "state.db", stage, summary)
         merge_course(source / "course", stage, summary)
         merge_soul(source / "SOUL.md", stage, summary)
         merge_profile(source / "profile.yaml", stage, summary)
+        merge_state_db(source / "state.db", home, summary)
         _commit_staged_home(stage, home)
     return summary
