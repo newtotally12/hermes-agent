@@ -1,0 +1,106 @@
+name: Hermes Backup Refresh
+
+on:
+  schedule:
+    # Every 20 days at 03:17 UTC, well inside the 90-day artifact retention.
+    - cron: "17 3 */20 * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+# Own group: this job must not share the live runner lock, and it must not
+# run while a runner is restoring or writing the same backup artifacts.
+concurrency:
+  group: hermes-backup-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Re-upload newest Hermes state backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Skip when a Hermes runner is active
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ACTIVE=$(gh run list --repo "$REPO" --workflow hermes-runner.yml --limit 20 \
+            --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending" or .status == "requested")] | length')
+          if [ "${ACTIVE:-0}" != "0" ]; then
+            echo "Hermes runner is active; skipping backup refresh."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download newest non-expired backup
+        id: download
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/backup-refresh"
+          ARTIFACT_ID=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[0].id // empty')
+          if [ -z "$ARTIFACT_ID" ]; then
+            echo "No non-expired hermes-state-backup artifact to refresh."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Refreshing artifact id=$ARTIFACT_ID"
+          echo "artifact_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+          gh api "repos/${REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > "$RUNNER_TEMP/backup-refresh/artifact.zip"
+          unzip -qo "$RUNNER_TEMP/backup-refresh/artifact.zip" -d "$RUNNER_TEMP/backup-refresh"
+          if [ ! -s "$RUNNER_TEMP/backup-refresh/hermes-state.enc" ]; then
+            echo "::error::Downloaded artifact is missing hermes-state.enc."
+            exit 1
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm the downloaded artifact is still newest
+        id: confirm
+        if: steps.gate.outputs.skip != 'true' && steps.download.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EXPECTED_ID: ${{ steps.download.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          NEWEST=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[0].id // empty')
+          if [ "$NEWEST" != "$EXPECTED_ID" ]; then
+            echo "A newer backup appeared during refresh; skipping re-upload."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Re-upload backup as a fresh artifact
+        if: steps.gate.outputs.skip != 'true' && steps.download.outputs.skip != 'true' && steps.confirm.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-state-backup
+          path: ${{ runner.temp }}/backup-refresh/hermes-state.enc
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Prune older backup artifacts (keep newest 3)
+        if: steps.gate.outputs.skip != 'true' && steps.download.outputs.skip != 'true' && steps.confirm.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OLD_IDS=$(gh api "repos/${REPO}/actions/artifacts?name=hermes-state-backup&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[3:] | .[].id')
+          for id in $OLD_IDS; do
+            echo "Deleting old backup artifact id=$id"
+            gh api -X DELETE "repos/${REPO}/actions/artifacts/${id}" || true
+          done
