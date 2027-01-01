@@ -247,12 +247,118 @@ export function createTunnelAgent(config = {}) {
     }
   }
 
+  let hermesBusy = false;
+  let resumeAfterShutdown = false;
+  const cronDueSoonMs = 5 * 60_000;
+
   function sendStatus(overrideState = null) {
     const activeStreams = httpReqs.size + wsUpstreams.size;
     const state =
       overrideState ||
-      (hermesReady ? (activeStreams > 0 ? "BUSY" : "READY") : "BOOTSTRAPPING");
-    send(encodeFrame(FRAME.CTRL_STATUS, 0, { state, hermesReady, runId, activeStreams }));
+      (hermesReady ? (activeStreams > 0 || hermesBusy ? "BUSY" : "READY") : "BOOTSTRAPPING");
+    send(
+      encodeFrame(FRAME.CTRL_STATUS, 0, {
+        state,
+        hermesReady,
+        runId,
+        activeStreams,
+        busy: hermesBusy,
+        resumeAfterShutdown,
+      })
+    );
+  }
+
+  function hermesAuthHeaders() {
+    const headers = { Host: `127.0.0.1:${hermesPort}` };
+    const token = (process.env.HERMES_DASHBOARD_SESSION_TOKEN || "").trim();
+    if (token) headers["X-Hermes-Session-Token"] = token;
+    return headers;
+  }
+
+  function hermesGetJson(path) {
+    return new Promise((resolve) => {
+      const req = http.request(
+        {
+          host: hermesHost,
+          port: hermesPort,
+          path,
+          method: "GET",
+          headers: hermesAuthHeaders(),
+          timeout: 4000,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              resolve(null);
+              return;
+            }
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            } catch {
+              resolve(null);
+            }
+          });
+        }
+      );
+      req.on("error", () => resolve(null));
+      req.on("timeout", () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.end();
+    });
+  }
+
+  function parseTimeMs(value) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value < 1e12 ? value * 1000 : value;
+    }
+    if (typeof value === "string" && value.trim()) {
+      const ms = Date.parse(value);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    return null;
+  }
+
+  /**
+   * Work that must keep the runner alive after the phone disconnects.
+   * Primary signal: authenticated GET /api/status `gateway_busy` / `active_agents`
+   * (turns, managed workers, running cron, API runs, deferred workers, delegations).
+   * Also: /api/sessions rows with turn_started_at, and /api/cron/jobs due within 5 minutes.
+   * Unreadable signals fail safe as busy.
+   */
+  async function probeHermesWork() {
+    const status = await hermesGetJson("/api/status");
+    if (!status || (status.gateway_busy === undefined && status.active_agents === undefined)) {
+      return { busy: true, readable: false, reason: "status_unreadable" };
+    }
+    if (status.gateway_busy === true || Number(status.active_agents) > 0) {
+      return { busy: true, readable: true, reason: "gateway_busy" };
+    }
+
+    const sessionsBody = await hermesGetJson("/api/sessions?limit=50&order=recent");
+    if (!sessionsBody || !Array.isArray(sessionsBody.sessions)) {
+      return { busy: true, readable: false, reason: "sessions_unreadable" };
+    }
+    if (sessionsBody.sessions.some((row) => row && row.turn_started_at)) {
+      return { busy: true, readable: true, reason: "session_turn" };
+    }
+
+    const cronBody = await hermesGetJson("/api/cron/jobs?profile=all");
+    const jobs = Array.isArray(cronBody) ? cronBody : Array.isArray(cronBody?.jobs) ? cronBody.jobs : null;
+    if (!jobs) {
+      return { busy: true, readable: false, reason: "cron_unreadable" };
+    }
+    const now = Date.now();
+    const cronSoon = jobs.some((job) => {
+      if (!job || job.enabled === false || job.state === "paused") return false;
+      const next = parseTimeMs(job.next_run_at);
+      return next !== null && next <= now + cronDueSoonMs;
+    });
+    if (cronSoon) return { busy: true, readable: true, reason: "cron_due_soon" };
+    return { busy: false, readable: true, reason: "idle" };
   }
 
   function probeHermes() {
@@ -554,9 +660,18 @@ export function createTunnelAgent(config = {}) {
       sendStatus();
     }
 
+    const work = hermesReady ? await probeHermesWork() : { busy: false, readable: true, reason: "not_ready" };
+    if (work.busy !== hermesBusy) {
+      hermesBusy = work.busy;
+      logger.log(`[agent] Hermes work state -> ${hermesBusy ? "busy" : "idle"} (${work.reason})`);
+      sendStatus();
+    } else {
+      hermesBusy = work.busy;
+    }
+
     const now = Date.now();
     const active = httpReqs.size + wsUpstreams.size;
-    if (active > 0) {
+    if (active > 0 || hermesBusy) {
       touchActivity();
     } else if (hermesReady && idleTimeoutMs > 0 && now - lastActivityAt >= idleTimeoutMs) {
       logger.log(`[agent] Idle timeout (${Math.round(idleTimeoutMs / 60_000)}m) reached; shutting down cleanly`);
@@ -565,7 +680,14 @@ export function createTunnelAgent(config = {}) {
     }
 
     if (maxRuntimeMs > 0 && now - startedAt >= maxRuntimeMs) {
-      logger.log(`[agent] Max runtime (${Math.round(maxRuntimeMs / 60_000)}m) reached; shutting down cleanly for backup`);
+      if (hermesBusy) {
+        resumeAfterShutdown = true;
+        logger.log(
+          `[agent] Max runtime (${Math.round(maxRuntimeMs / 60_000)}m) reached while Hermes is still busy (${work.reason}); shutting down for backup`
+        );
+      } else {
+        logger.log(`[agent] Max runtime (${Math.round(maxRuntimeMs / 60_000)}m) reached; shutting down cleanly for backup`);
+      }
       triggerShutdown("max-runtime");
     }
   }, healthPollMs);

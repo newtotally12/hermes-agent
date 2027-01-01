@@ -184,6 +184,8 @@ jobs:
           set -euo pipefail
           # Start outbound tunnel agent immediately so Gateway sees BOOTSTRAPPING state.
           # GATEWAY_URL is https://...; the agent upgrades it to wss://.../_tunnel.
+          # HERMES_DASHBOARD_SESSION_TOKEN is already in this step env so the agent
+          # can read authenticated /api/status busy state before idle shutdown.
           node "$RUNNER_TEMP/tunnel/tunnel-agent.mjs" &
           AGENT_PID=$!
 
