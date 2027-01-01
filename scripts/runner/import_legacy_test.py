@@ -133,7 +133,8 @@ class ImportDedupeTests(unittest.TestCase):
         self.assertEqual(rows["sess-1"], "current")
         self.assertEqual(rows["sess-2"], "imported")
         self.assertEqual(messages[1], "keep me")
-        self.assertEqual(messages[2], "new row")
+        self.assertIn("new row", messages.values())
+        self.assertIn("legacy message", messages.values())
         self.assertGreaterEqual(summary.bucket("state.db").added, 2)
 
     def test_config_and_env_keep_runner_keys(self) -> None:

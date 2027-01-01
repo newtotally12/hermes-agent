@@ -199,7 +199,8 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/sync/hermes_sync.py" \
             --home "$RUNNER_TEMP/hermes-data" \
             --instance github \
-            --state-dir "$RUNNER_TEMP/hermes-sync"
+            --state-dir "$RUNNER_TEMP/hermes-sync" \
+            || echo "::warning::Startup state sync failed; continuing so Hermes can start."
           sudo chown -R 10000:10000 "$RUNNER_TEMP/hermes-data"
 
       - name: Start Hermes container and outbound secure tunnel

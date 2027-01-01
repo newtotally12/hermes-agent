@@ -576,7 +576,10 @@ def main() -> None:
             raise SystemExit(sync_once(args))
     except Exception as exc:
         log(f"Sync failed: {type(exc).__name__}: {exc}")
-        raise SystemExit(1)
+        if args.dry_run:
+            raise SystemExit(1)
+        print(f"::warning::Hermes state sync failed: {type(exc).__name__}: {exc}", flush=True)
+        raise SystemExit(0)
 
 
 if __name__ == "__main__":

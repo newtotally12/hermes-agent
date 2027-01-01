@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -38,6 +39,7 @@ from hermes_merge import (  # noqa: E402
     merge_skills,
     merge_soul,
     merge_state_db,
+    _commit_staged_home,
 )
 
 __all__ = [
@@ -83,26 +85,33 @@ def merge_legacy(legacy_root: Path, home: Path, *, include_credentials: bool = T
     if not legacy_home.is_dir():
         legacy_home = legacy_root
 
-    merge_skills(legacy_home / "skills", home, summary)
-    merge_memories(legacy_home / "memories", home, summary)
-    merge_cron(legacy_home / "cron", home, summary)
-    merge_sessions_dir(legacy_home / "sessions", home, summary)
-    merge_state_db(legacy_home / "state.db", home, summary)
-    merge_course(legacy_root / "course", home, summary)
-    if (legacy_home / "course").is_dir() and not (legacy_root / "course").is_dir():
-        merge_course(legacy_home / "course", home, summary)
-    merge_soul(legacy_home / "SOUL.md", home, summary)
-    merge_profile(legacy_home / "profile.yaml", home, summary)
+    with tempfile.TemporaryDirectory(prefix="hermes-import-stage-") as tmp:
+        stage = Path(tmp) / "home"
+        if any(home.iterdir()):
+            shutil.copytree(home, stage)
+        else:
+            stage.mkdir()
+        merge_skills(legacy_home / "skills", stage, summary)
+        merge_memories(legacy_home / "memories", stage, summary)
+        merge_cron(legacy_home / "cron", stage, summary)
+        merge_sessions_dir(legacy_home / "sessions", stage, summary)
+        merge_state_db(legacy_home / "state.db", stage, summary)
+        merge_course(legacy_root / "course", stage, summary)
+        if (legacy_home / "course").is_dir() and not (legacy_root / "course").is_dir():
+            merge_course(legacy_home / "course", stage, summary)
+        merge_soul(legacy_home / "SOUL.md", stage, summary)
+        merge_profile(legacy_home / "profile.yaml", stage, summary)
 
-    if include_config:
-        legacy_config = legacy_home / "config.yaml"
-        if legacy_config.is_file() or (home / "config.yaml").is_file():
-            current = (home / "config.yaml").read_text("utf-8") if (home / "config.yaml").is_file() else ""
-            legacy = legacy_config.read_text("utf-8") if legacy_config.is_file() else ""
-            (home / "config.yaml").write_text(merge_config(current, legacy, summary), "utf-8")
+        if include_config:
+            legacy_config = legacy_home / "config.yaml"
+            if legacy_config.is_file() or (stage / "config.yaml").is_file():
+                current = (stage / "config.yaml").read_text("utf-8") if (stage / "config.yaml").is_file() else ""
+                legacy = legacy_config.read_text("utf-8") if legacy_config.is_file() else ""
+                (stage / "config.yaml").write_text(merge_config(current, legacy, summary), "utf-8")
 
-    if include_credentials:
-        merge_credentials(legacy_root / "credentials", home, summary)
+        if include_credentials:
+            merge_credentials(legacy_root / "credentials", stage, summary)
+        _commit_staged_home(stage, home)
     print(summary.render())
     return summary
 
